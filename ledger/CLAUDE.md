@@ -8,8 +8,12 @@
 지켜야 할 것
 - 기존 줄 수정 금지. 정정·개정·종료도 새 레코드(C 는 같은 ID + action revise/close).
 - 에이전트 블록에서는 D 만 받는다. E/PASS 는 거부하고 R.rejected 에 남긴다.
-- Stop hook 은 `stop_hook_active=true` 이면 다시 반송하지 않는다 (무한 반송 방지).
-- commit-msg 는 아직 어떤 커밋에도 안 붙은 D 만 trailer 로 붙인다 (git log trailer 로 계산, 별도 상태 없음).
+- Stop hook 은 `stop_hook_active=true` 이면 다시 반송하지 않는다 (무한 반송 방지). 재시도 때도 유효한 D 는 기록한다.
+- 이번 턴 커밋 = 직전 Stop R 의 head 이후 커밋 중 Ledger-Decision trailer 가 없는 것. 반송 R 은 head 를 남기지 않는다.
+- D 의 decided_by·refs 는 에이전트 값을 무시하고 hook 이 채운다.
+- commit-msg 는 commits 가 비어 있고 아직 어떤 커밋에도 안 붙은 D 만 trailer 로 붙인다. 기존 trailer 는 ledger 에 있는 C@v 인지 검사한다.
+- E 는 `worktree_tree()`(임시 인덱스) 로 계산한 tree 로 커밋과 연결된다. 실제 인덱스는 건드리지 않는다.
+- 재설치해도 install.json 의 base_commit 은 바꾸지 않는다(커버리지 분모).
 - 네트워크·비표준 모듈 import 금지 (tests/check_m1.py 의 NA 검사가 확인).
 
 의존: tests/ 가 이 패키지를 `bin/ledger` 로 호출한다.

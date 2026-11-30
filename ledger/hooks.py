@@ -2,14 +2,19 @@
 
 Stop hook (F1 Capture)
   - 입력: Claude Code 가 stdin 으로 주는 JSON {session_id, transcript_path, stop_hook_active, ...}
-  - 마지막 답변에서 ```ledger ... ``` 블록을 찾아 D 레코드로 기록한다.
-  - 블록이 없거나 형식이 틀리면 1회 반송({"decision":"block"}) 한다.
-    반송 뒤에도(stop_hook_active=true) 없으면 통과시키고 R 레코드에 경고를 남긴다.
-  - 블록 안에 E(증빙)나 PASS 판정이 있어도 기록하지 않는다. E 는 run-test 로만 생긴다.
+  - 답변의 마지막 ```ledger ... ``` 블록을 찾아 D 레코드로 기록한다.
+  - 이번 턴(직전 Stop 이후)에 만들어진 커밋을 D 에 직접 연결한다 (커밋 → Stop 순서 대응).
+  - 다음 경우 1회 반송({"decision":"block"}) 한다.
+      블록 없음 / 형식 오류 / 이번 턴에 커밋이 있는데 D 가 0개
+    반송 뒤(stop_hook_active=true)에는 다시 반송하지 않는다. 유효한 D 는 기록하고 R 에 경고를 남긴다.
+  - 블록 안의 E(증빙)·PASS 판정은 기록하지 않는다. E 는 run-test 로만 생긴다.
+  - decided_by, refs 는 에이전트 값을 쓰지 않고 hook 이 채운다.
 
 commit-msg hook (F2 Link)
-  - 활성 Contract 를 Ledger-Contract trailer 로, 아직 어느 커밋에도 연결되지 않은
-    그 Contract 의 D 를 Ledger-Decision trailer 로 붙인다.
+  - 활성 Contract 를 Ledger-Contract trailer 로 붙인다.
+    이미 trailer 가 있으면 ledger 에 존재하는 C@v 인지 검사한다.
+  - 아직 어느 커밋에도 연결되지 않은 그 Contract 의 D 를 Ledger-Decision trailer 로 붙인다
+    (Stop → 커밋 순서 대응).
 """
 from __future__ import annotations
 
@@ -21,12 +26,15 @@ from pathlib import Path
 from . import gitutil, store
 
 BLOCK_RE = re.compile(r"```ledger[ \t]*\n(.*?)```", re.DOTALL)
+CREF_RE = re.compile(r"^(C-\d{2,})@v(\d+)$")
 D_FIELDS = ("what", "why")
+HOOK_MARK = "# ledger-gate commit-msg"
 
 REASON_MISSING = (
-    "Ledger: 답변 끝에 ```ledger 블록이 없습니다. 이번 답변에서 내린 결정을 "
+    "Ledger: 답변 마지막에 ```ledger 블록이 없습니다. 이번 답변에서 내린 결정을 "
     '한 줄에 하나씩 JSON 으로 적어 주세요. 예: {"type":"D","what":"...","why":"...",'
-    '"alternatives":["..."]}  결정이 없으면 빈 블록을 남기면 됩니다.'
+    '"alternatives":["..."]}  이번 턴에 커밋을 만들었다면 D 가 1개 이상 있어야 합니다. '
+    "커밋도 결정도 없을 때만 빈 블록을 남깁니다."
 )
 
 
@@ -74,7 +82,7 @@ def last_answer(transcript_path: str) -> str:
 
 
 def parse_block(text: str) -> tuple[bool, list[dict], list[dict], list[str]]:
-    """(블록 있음, 받은 D 목록, 거부한 항목, 형식 오류) 를 돌려준다. 마지막 블록만 본다."""
+    """(블록 있음, 받은 D 목록, 거부한 항목, 형식 오류). 답변의 마지막 ledger 블록만 본다."""
     blocks = BLOCK_RE.findall(text)
     if not blocks:
         return False, [], [], []
@@ -106,6 +114,20 @@ def parse_block(text: str) -> tuple[bool, list[dict], list[dict], list[str]]:
 
 # ---------------------------------------------------------------- stop hook
 
+def _turn_commits(records: list[dict]) -> list[str]:
+    """직전 Stop(R.head) 이후 생긴 커밋. 첫 턴이면 설치 시점 base 이후."""
+    prev = None
+    for r in reversed(records):
+        if r["type"] == "R" and r.get("kind", "round") == "round" and "head" in r:
+            prev = r["head"]
+            break
+    if prev is None:
+        prev = store.install_info().get("base_commit")
+    # 턴 사이에 사람이 만든 커밋처럼 이미 trailer 로 D 가 붙은 커밋은 이번 턴 몫이 아니다
+    return [c for c in gitutil.commits_between(prev, gitutil.head())
+            if not gitutil.trailer_values(c, "Ledger-Decision")]
+
+
 def stop_hook(stdin_text: str) -> tuple[str, int]:
     """(stdout 으로 낼 문자열, exit code)"""
     data = json.loads(stdin_text or "{}")
@@ -114,36 +136,44 @@ def stop_hook(stdin_text: str) -> tuple[str, int]:
     found, ds, rejected, errors = parse_block(answer)
     active = store.active_contract()
     refs = [store.cref(active)] if active else []
+    head = gitutil.head()
+    commits = _turn_commits(store.read_all())
 
-    if (not found or errors) and not retry:
-        reason = REASON_MISSING if not found else "Ledger: 블록 형식 오류 — " + "; ".join(errors)
-        store.append("R", {
-            "session_id": data.get("session_id"), "block_found": found,
-            "outcome": "returned", "errors": errors, "decisions": [], "rejected": rejected,
-        })
-        return json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False), 0
+    problem = None
+    if not found:
+        problem = REASON_MISSING
+    elif errors:
+        problem = "Ledger: 블록 형식 오류 — " + "; ".join(errors)
+    elif commits and not ds:
+        problem = (f"Ledger: 이번 턴에 커밋 {len(commits)}개가 생겼는데 D 가 없습니다. "
+                   "그 커밋에서 내린 결정을 ledger 블록에 D 로 적어 주세요.")
+    base = {"kind": "round", "session_id": data.get("session_id"), "block_found": found,
+            "head": head, "turn_commits": commits, "errors": errors, "rejected": rejected}
+
+    if problem and not retry:
+        # 반송: head 를 남기지 않아 다음 Stop 에서 같은 커밋을 다시 이번 턴으로 본다
+        rec = {k: v for k, v in base.items() if k != "head"}
+        store.append("R", {**rec, "outcome": "returned", "decisions": []})
+        return json.dumps({"decision": "block", "reason": problem}, ensure_ascii=False), 0
 
     d_ids = []
-    if not errors:
-        for d in ds:
-            rec = store.append("D", {
-                "what": d["what"], "why": d["why"],
-                "alternatives": d.get("alternatives", []),
-                "decided_by": d.get("decided_by", "agent"),
-                "refs": d.get("refs") or refs,
-                "session_id": data.get("session_id"),
-            })
-            d_ids.append(rec["id"])
-    warning = None
-    if not found:
-        warning = "반송 후에도 ledger 블록 없음 — 통과시킴"
-    elif errors:
-        warning = "반송 후에도 형식 오류 — 통과시킴"
-    store.append("R", {
-        "session_id": data.get("session_id"), "block_found": found,
-        "outcome": "passed_with_warning" if warning else "recorded",
-        "warning": warning, "errors": errors, "decisions": d_ids, "rejected": rejected,
-    })
+    for d in ds:  # 형식 오류가 있어도 유효한 D 는 기록한다
+        rec = store.append("D", {
+            "what": d["what"], "why": d["why"],
+            "alternatives": d.get("alternatives", []),
+            "decided_by": "agent",          # 에이전트 입력값은 쓰지 않음
+            "refs": refs,                   # 활성 Contract 로 hook 이 채움
+            "commits": commits,             # 이번 턴의 커밋에 직접 연결
+            "session_id": data.get("session_id"),
+        })
+        d_ids.append(rec["id"])
+    if problem:
+        outcome, warning = "passed_with_warning", "반송 후에도 해결 안 됨 — 통과시킴: " + problem
+    elif not ds:
+        outcome, warning = "recorded_empty", None
+    else:
+        outcome, warning = "recorded", None
+    store.append("R", {**base, "outcome": outcome, "warning": warning, "decisions": d_ids})
     return "", 0
 
 
@@ -151,8 +181,18 @@ def stop_hook(stdin_text: str) -> tuple[str, int]:
 
 def commit_msg_hook(msg_path: str) -> int:
     msg = Path(msg_path).read_text(encoding="utf-8")
-    if re.search(r"^Ledger-Contract:", msg, re.MULTILINE):
-        return 0  # 이미 붙어 있으면 그대로 (amend 등)
+    records = store.read_all()
+    cs = store.contracts(records)
+    existing = re.findall(r"^Ledger-Contract:\s*(.+)$", msg, re.MULTILINE)
+    if existing:
+        # amend 등으로 이미 붙어 있으면, ledger 에 있는 C@v 인지만 확인
+        for line in existing:
+            for ref in [x.strip() for x in line.split(",") if x.strip()]:
+                m = CREF_RE.match(ref)
+                if not m or m.group(1) not in cs or int(m.group(2)) > cs[m.group(1)]["version"]:
+                    sys.stderr.write(f"ledger: ledger 에 없는 Contract trailer 입니다: {ref}\n")
+                    return 1
+        return 0
     active = store.active_contract()
     if not active:
         sys.stderr.write("ledger: 열린 Contract 가 없습니다. `ledger contract open` 또는 `ledger contract use` 후 커밋하세요.\n")
@@ -160,8 +200,8 @@ def commit_msg_hook(msg_path: str) -> int:
     ref = store.cref(active)
     linked = set(gitutil.all_trailer_values("Ledger-Decision"))
     pending = [
-        r["id"] for r in store.read_all()
-        if r["type"] == "D" and r["id"] not in linked
+        r["id"] for r in records
+        if r["type"] == "D" and r["id"] not in linked and not r.get("commits")
         and any(x.split("@")[0] == active["id"] for x in r.get("refs", []))
     ]
     args = ["interpret-trailers", "--in-place", "--trailer", f"Ledger-Contract: {ref}"]
@@ -175,13 +215,15 @@ def commit_msg_hook(msg_path: str) -> int:
 
 def install(python: str, pkg_root: Path) -> dict:
     top = gitutil.toplevel()
-    hooks_dir = Path(gitutil.git("rev-parse", "--git-path", "hooks"))
-    if not hooks_dir.is_absolute():
-        hooks_dir = top / hooks_dir
+    hooks_dir = gitutil.git_path("hooks")
     hooks_dir.mkdir(parents=True, exist_ok=True)
     hook = hooks_dir / "commit-msg"
+    backup = hooks_dir / "commit-msg.ledger-backup"
+    if hook.exists() and HOOK_MARK not in hook.read_text(errors="ignore"):
+        hook.rename(backup)  # 기존 hook 은 지우지 않고 먼저 실행되도록 체이닝
+    chain = f'[ -x "{backup}" ] && {{ "{backup}" "$1" || exit $?; }}\n' if backup.exists() else ""
     hook.write_text(
-        "#!/bin/sh\n"
+        "#!/bin/sh\n" + HOOK_MARK + "\n" + chain +
         f'PYTHONPATH="{pkg_root}" exec "{python}" -m ledger hook commit-msg "$1"\n'
     )
     hook.chmod(0o755)
@@ -195,10 +237,16 @@ def install(python: str, pkg_root: Path) -> dict:
         stop.append({"hooks": [{"type": "command", "command": cmd}]})
     settings_path.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
 
-    info = {"installed_at": store.now(), "base_commit": gitutil.head()}
     d = store.ledger_dir()
     d.mkdir(parents=True, exist_ok=True)
-    (d / "install.json").write_text(json.dumps(info, ensure_ascii=False) + "\n")
+    prev = store.install_info()
+    if prev:   # 재설치해도 분모의 기준(base_commit)은 처음 값을 유지
+        info = prev
+        store.append("R", {"kind": "install", "reinstall": True, "base_commit": prev.get("base_commit"), "head": gitutil.head()})
+    else:
+        info = {"installed_at": store.now(), "base_commit": gitutil.head()}
+        (d / "install.json").write_text(json.dumps(info, ensure_ascii=False) + "\n")
+        store.append("R", {"kind": "install", "reinstall": False, "base_commit": info["base_commit"]})
     gi = top / ".gitignore"
     lines = gi.read_text().splitlines() if gi.exists() else []
     if ".ledger/" not in lines:

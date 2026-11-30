@@ -91,7 +91,13 @@ def contracts(records: list[dict] | None = None) -> dict[str, dict]:
             state[r["id"]]["status"] = "open"
         elif action == "close" and r["id"] in state:
             state[r["id"]]["status"] = "closed"
+        # action == "use" 는 활성 전환 이력일 뿐 상태를 바꾸지 않는다
     return state
+
+
+def install_info() -> dict:
+    p = ledger_dir() / "install.json"
+    return json.loads(p.read_text()) if p.exists() else {}
 
 
 def active_file() -> Path:
@@ -110,6 +116,7 @@ def active_contract() -> dict | None:
 
 
 def set_active(cid: str) -> None:
+    """활성 Contract 포인터. 전환 이력은 CLI 가 C(action=use) 레코드로 따로 남긴다."""
     active_file().parent.mkdir(parents=True, exist_ok=True)
     active_file().write_text(cid + "\n")
 

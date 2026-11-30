@@ -5,6 +5,7 @@
   ledger contract use C-01 | revise C-01 [...] | close C-01 | list
   ledger run-test -- <command...>
   ledger trace <commit> [--json]
+  ledger coverage [--json]
   ledger hook stop            (Claude Code Stop hook, stdin JSON)
   ledger hook commit-msg FILE (git commit-msg hook)
 """
@@ -13,6 +14,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import platform
 import subprocess
 import sys
@@ -38,7 +40,9 @@ def cmd_contract(a) -> int:
         rec = store.append("C", {
             "action": "open", "version": 1, "goal": a.goal,
             "done_when": a.done_when or [], "not_allowed": a.not_allowed or [],
-            "scope": a.scope or [], "approved_by": "human",
+            "scope": a.scope or [],
+            # 사람 승인 절차는 MVP 범위 밖. 대화형 터미널에서 실행됐는지만 기록한다 (README 한계 참고)
+            "opened_via": "tty" if sys.stdin.isatty() else "non-tty",
         })
         store.set_active(rec["id"])
         print(f"{rec['id']}@v1 열림 (활성)")
@@ -57,8 +61,12 @@ def cmd_contract(a) -> int:
             print(f"{a.cid} 는 닫혀 있습니다", file=sys.stderr)
             return 1
         store.set_active(a.cid)
+        store.append("C", {"action": "use", "version": c["version"]}, record_id=a.cid)
         print(f"활성 Contract: {store.cref(c)}")
     elif a.action == "revise":
+        if c["status"] != "open":
+            print(f"{a.cid} 는 닫혀 있어 개정할 수 없습니다", file=sys.stderr)
+            return 1
         fields = {"action": "revise", "version": c["version"] + 1}
         for k in ("goal", "done_when", "not_allowed", "scope"):
             v = getattr(a, k)
@@ -81,21 +89,23 @@ def cmd_run_test(a) -> int:
         return 2
     logs = store.ledger_dir() / "logs"
     logs.mkdir(parents=True, exist_ok=True)
-    tmp = logs / "_running.log"
+    tree = gitutil.worktree_tree()   # 테스트가 돈 내용의 tree 해시 (커밋 전/후 모두 대응)
+    tmp = logs / f"_running.{os.getpid()}.log"
     with open(tmp, "wb") as f:
         r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT)
+    sha = sha256_file(tmp)
+    final = logs / f"{sha}.log"      # 로그는 내용 주소로 저장한 뒤에 E 를 남긴다
+    tmp.replace(final)
     active = store.active_contract()
     rec = store.append("E", {
         "cmd": cmd, "exit_code": r.returncode,
         "result": "PASS" if r.returncode == 0 else "FAIL",
-        "log_sha256": sha256_file(tmp),
-        "commit": gitutil.head(), "dirty": gitutil.is_dirty(),
+        "log_sha256": sha, "log_path": f"logs/{sha}.log",
+        "tree": tree, "commit": gitutil.head(), "dirty": gitutil.is_dirty(),
         "validated_against": store.cref(active) if active else None,
         "env": {"python": platform.python_version(), "os": platform.platform()},
     })
-    final = logs / f"{rec['id']}.log"
-    tmp.rename(final)
-    print(f"{rec['id']}: {rec['result']} (exit {r.returncode}) sha256={rec['log_sha256'][:12]}… commit={str(rec['commit'])[:7]}")
+    print(f"{rec['id']}: {rec['result']} (exit {r.returncode}) sha256={sha[:12]}… tree={tree[:7]} dirty={rec['dirty']}")
     return r.returncode
 
 
@@ -118,14 +128,24 @@ def build_trace(commit: str) -> dict:
                 snap.update({k: v for k, v in r.items() if k not in ("action", "ts")})
         contracts.append({"ref": ref, "goal": snap.get("goal"), "done_when": snap.get("done_when", []),
                           "status_now": c.get("status")})
-    decisions = [r for r in records if r["type"] == "D" and r["id"] in d_ids]
-    evidence = [r for r in records if r["type"] == "E" and r.get("commit") == full]
-    return {"commit": full, "contracts": contracts, "decisions": decisions,
-            "files": gitutil.changed_files(full), "evidence": evidence}
+    # D: Stop → 커밋 순서면 trailer 로, 커밋 → Stop 순서면 D.commits 로 연결된다
+    decisions = [r for r in records if r["type"] == "D" and (r["id"] in d_ids or full in r.get("commits", []))]
+    # E: 테스트가 돈 내용(tree)이 이 커밋의 tree 와 같으면 이 커밋의 증빙
+    tree = gitutil.tree_of(full)
+    evidence = [r for r in records if r["type"] == "E" and r.get("tree") == tree]
+    warnings = []
+    if not contracts:
+        warnings.append("Contract trailer 없음")
+    if not decisions:
+        warnings.append("연결된 D 없음")
+    if not any(e["result"] == "PASS" for e in evidence):
+        warnings.append("이 커밋 내용에 대한 PASS E 없음")
+    return {"commit": full, "tree": tree, "contracts": contracts, "decisions": decisions,
+            "files": gitutil.changed_files(full), "evidence": evidence, "warnings": warnings}
 
 
 def print_trace(t: dict) -> None:
-    print(f"commit {t['commit'][:10]}")
+    print(f"commit {t['commit']}")
     print("C  Contract")
     for c in t["contracts"] or [{"ref": "(없음)"}]:
         print(f"   {c['ref']}  {c.get('goal') or ''}")
@@ -133,16 +153,43 @@ def print_trace(t: dict) -> None:
             print(f"      done_when: {dw}")
     print("D  Decision")
     for d in t["decisions"] or [{"id": "(없음)"}]:
-        print(f"   {d['id']}  {d.get('what', '')}" + (f"  — why: {d['why']}" if d.get("why") else ""))
+        how = "" if "what" not in d else ("  [trailer]" if not d.get("commits") else "  [turn]")
+        print(f"   {d['id']}  {d.get('what', '')}" + (f"  — why: {d['why']}" if d.get("why") else "") + how)
     print("F  변경 파일")
     for f in t["files"] or ["(없음)"]:
         print(f"   {f}")
     print("E  Evidence")
     for e in t["evidence"] or [{"id": "(없음)"}]:
         if "exit_code" in e:
-            print(f"   {e['id']}  {e['result']}  exit={e['exit_code']}  sha256={e['log_sha256'][:16]}…  against={e.get('validated_against')}")
+            when = "커밋 전 실행" if e.get("dirty") or e.get("commit") != t["commit"] else "커밋 후 실행"
+            print(f"   {e['id']}  {e['result']}  exit={e['exit_code']}  sha256={e['log_sha256']}")
+            print(f"         cmd={' '.join(e['cmd'])}  against={e.get('validated_against')}  ({when})")
         else:
             print(f"   {e['id']}")
+    for w in t.get("warnings", []):
+        print(f"!  {w}")
+
+
+def cmd_coverage(a) -> int:
+    """최종 지표: hook 설치 이후 커밋 중 C·D·E(PASS) 가 모두 연결된 비율."""
+    base = store.install_info().get("base_commit")
+    commits = gitutil.commits_between(base, gitutil.head())
+    rows = [build_trace(c) for c in commits]
+    n = len(rows)
+    has_c = sum(bool(r["contracts"]) for r in rows)
+    has_d = sum(bool(r["decisions"]) for r in rows)
+    has_e = sum(any(e["result"] == "PASS" for e in r["evidence"]) for r in rows)
+    full = sum(not r["warnings"] for r in rows)
+    out = {"base_commit": base, "commits": n, "with_C": has_c, "with_D": has_d,
+           "with_PASS_E": has_e, "fully_linked": full,
+           "coverage": round(full / n, 4) if n else None}
+    if a.json:
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        print(f"설치 이후 커밋 {n}개 (base {str(base)[:7]})")
+        print(f"  C {has_c}/{n} · D {has_d}/{n} · PASS E {has_e}/{n} · 모두 연결 {full}/{n}"
+              + (f" = {full / n:.0%}" if n else ""))
+    return 0
 
 
 def cmd_trace(a) -> int:
@@ -177,6 +224,9 @@ def main(argv=None) -> int:
     tr.add_argument("commit")
     tr.add_argument("--json", action="store_true")
 
+    cv = sub.add_parser("coverage")
+    cv.add_argument("--json", action="store_true")
+
     hk = sub.add_parser("hook")
     hk.add_argument("which", choices=["stop", "commit-msg"])
     hk.add_argument("file", nargs="?")
@@ -194,6 +244,8 @@ def main(argv=None) -> int:
         return cmd_run_test(a)
     if a.cmd == "trace":
         return cmd_trace(a)
+    if a.cmd == "coverage":
+        return cmd_coverage(a)
     if a.cmd == "hook":
         if a.which == "stop":
             out, code = hooks.stop_hook(sys.stdin.read())
