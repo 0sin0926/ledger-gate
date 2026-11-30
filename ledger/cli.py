@@ -6,6 +6,7 @@
   ledger run-test -- <command...>
   ledger trace <commit> [--json]
   ledger coverage [--json]
+  ledger hook prompt          (Claude Code UserPromptSubmit hook, stdin JSON)
   ledger hook stop            (Claude Code Stop hook, stdin JSON)
   ledger hook commit-msg FILE (git commit-msg hook)
 """
@@ -228,7 +229,7 @@ def main(argv=None) -> int:
     cv.add_argument("--json", action="store_true")
 
     hk = sub.add_parser("hook")
-    hk.add_argument("which", choices=["stop", "commit-msg"])
+    hk.add_argument("which", choices=["prompt", "stop", "commit-msg"])
     hk.add_argument("file", nargs="?")
 
     a = p.parse_args(argv)
@@ -247,8 +248,9 @@ def main(argv=None) -> int:
     if a.cmd == "coverage":
         return cmd_coverage(a)
     if a.cmd == "hook":
-        if a.which == "stop":
-            out, code = hooks.stop_hook(sys.stdin.read())
+        if a.which in ("prompt", "stop"):
+            fn = hooks.prompt_hook if a.which == "prompt" else hooks.stop_hook
+            out, code = fn(sys.stdin.read())
             if out:
                 print(out)
             return code

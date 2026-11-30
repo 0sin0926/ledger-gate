@@ -117,6 +117,11 @@ rs = [r for r in records if r["type"] == "R" and r.get("kind", "round") == "roun
 miss_warn = [r for r in rs if r.get("outcome") == "passed_with_warning" and not r["block_found"]]
 d7 = [r for r in records if r["type"] == "D" and post[6] in r.get("commits", [])] if len(post) >= 7 else []
 d10 = [r for r in records if r["type"] == "D" and post[9] in r.get("commits", [])] if len(post) >= 10 else []
+# R2-01: 결정만 한 턴(5b) 다음 커밋 턴(6) — 6번 커밋은 5b 의 D(trailer)와 6턴의 D(commits)를 모두 가져야 한다
+d5b = [r for r in records if r["type"] == "D" and r.get("session_id") == "sim-5b"]
+d6_turn = [r for r in records if r["type"] == "D" and post[5] in r.get("commits", [])] if len(post) >= 6 else []
+tr6 = git("log", "-1", "--format=%(trailers:key=Ledger-Decision,valueonly)", post[5]).split(",") if len(post) >= 6 else []
+d3_turn = [r for r in records if r["type"] == "D" and post[2] in r.get("commits", [])] if len(post) >= 3 else []
 cases = {
     "누락 1회째 반송": blocked("stop_missing_1st"),
     "누락 2회째 통과": hook_out("stop_missing_2nd") == "" and len(miss_warn) == 1,
@@ -125,8 +130,11 @@ cases = {
     "형식 오류 반송": blocked("stop_7_partial_1st"),
     "재시도 시 유효 D 보존": hook_out("stop_7_partial_2nd") == "" and len(d7) == 1,
     "위조 decided_by/refs 무시": len(d7) == 1 and d7[0]["decided_by"] == "agent" and d7[0]["refs"] == ["C-02@v1"],
+    "결정만 한 턴 → 다음 커밋 trailer": len(d5b) == 1 and d5b[0]["id"] in [x.strip() for x in tr6] and not d5b[0]["commits"],
+    "커밋 턴의 D 는 그 커밋에 연결": len(d6_turn) == 1 and d6_turn[0]["session_id"] == "sim-6",
+    "턴 밖 사람 커밋은 다음 턴 몫 아님": not d3_turn,
 }
-check("M1-4", "블록 누락·빈 블록·형식 오류 → 1회 반송, 연속 2회째는 통과(유효 D 보존) + 경고 R",
+check("M1-4", "블록 누락·빈 블록·형식 오류 → 1회 반송, 연속 2회째는 통과(유효 D 보존) + 경고 R, 턴 단위 D 연결",
       all(cases.values()), ", ".join(f"{k}={v}" for k, v in cases.items()))
 
 # ---- NA: 금지 조건 + 우회 시도

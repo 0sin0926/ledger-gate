@@ -3,7 +3,7 @@
 Stop hook (F1 Capture)
   - 입력: Claude Code 가 stdin 으로 주는 JSON {session_id, transcript_path, stop_hook_active, ...}
   - 답변의 마지막 ```ledger ... ``` 블록을 찾아 D 레코드로 기록한다.
-  - 이번 턴(직전 Stop 이후)에 만들어진 커밋을 D 에 직접 연결한다 (커밋 → Stop 순서 대응).
+  - 이번 턴(UserPromptSubmit 이후)에 만들어진 커밋을 D 에 직접 연결한다 (커밋 → Stop 순서 대응).
   - 다음 경우 1회 반송({"decision":"block"}) 한다.
       블록 없음 / 형식 오류 / 이번 턴에 커밋이 있는데 D 가 0개
     반송 뒤(stop_hook_active=true)에는 다시 반송하지 않는다. 유효한 D 는 기록하고 R 에 경고를 남긴다.
@@ -114,18 +114,33 @@ def parse_block(text: str) -> tuple[bool, list[dict], list[dict], list[str]]:
 
 # ---------------------------------------------------------------- stop hook
 
-def _turn_commits(records: list[dict]) -> list[str]:
-    """직전 Stop(R.head) 이후 생긴 커밋. 첫 턴이면 설치 시점 base 이후."""
-    prev = None
+def _turn_commits(records: list[dict], session_id: str | None) -> list[str]:
+    """이번 턴에 생긴 커밋.
+
+    턴 시작은 UserPromptSubmit hook 이 남긴 R(kind=prompt).head 로 안다.
+    그래서 턴과 턴 사이에 사람이 만든 커밋은 이번 턴 몫이 아니다.
+    prompt 기록이 없으면(구버전 설치 등) 직전 Stop 의 head, 그것도 없으면 설치 시점 base 를 쓴다.
+    """
+    start = None
     for r in reversed(records):
-        if r["type"] == "R" and r.get("kind", "round") == "round" and "head" in r:
-            prev = r["head"]
+        if r["type"] != "R":
+            continue
+        if r.get("kind") == "prompt" and r.get("session_id") == session_id:
+            start = r.get("head")
             break
-    if prev is None:
-        prev = store.install_info().get("base_commit")
-    # 턴 사이에 사람이 만든 커밋처럼 이미 trailer 로 D 가 붙은 커밋은 이번 턴 몫이 아니다
-    return [c for c in gitutil.commits_between(prev, gitutil.head())
-            if not gitutil.trailer_values(c, "Ledger-Decision")]
+        if r.get("kind", "round") == "round" and "head" in r:
+            start = r["head"]
+            break
+    else:
+        start = store.install_info().get("base_commit")
+    return gitutil.commits_between(start, gitutil.head())
+
+
+def prompt_hook(stdin_text: str) -> tuple[str, int]:
+    """UserPromptSubmit hook: 턴 시작 시점의 HEAD 를 남긴다."""
+    data = json.loads(stdin_text or "{}")
+    store.append("R", {"kind": "prompt", "session_id": data.get("session_id"), "head": gitutil.head()})
+    return "", 0
 
 
 def stop_hook(stdin_text: str) -> tuple[str, int]:
@@ -137,7 +152,7 @@ def stop_hook(stdin_text: str) -> tuple[str, int]:
     active = store.active_contract()
     refs = [store.cref(active)] if active else []
     head = gitutil.head()
-    commits = _turn_commits(store.read_all())
+    commits = _turn_commits(store.read_all(), data.get("session_id"))
 
     problem = None
     if not found:
@@ -231,10 +246,11 @@ def install(python: str, pkg_root: Path) -> dict:
     settings_path = top / ".claude" / "settings.json"
     settings_path.parent.mkdir(parents=True, exist_ok=True)
     settings = json.loads(settings_path.read_text()) if settings_path.exists() else {}
-    cmd = f'PYTHONPATH="{pkg_root}" "{python}" -m ledger hook stop'
-    stop = settings.setdefault("hooks", {}).setdefault("Stop", [])
-    if not any(h.get("command") == cmd for g in stop for h in g.get("hooks", [])):
-        stop.append({"hooks": [{"type": "command", "command": cmd}]})
+    for event, which in (("UserPromptSubmit", "prompt"), ("Stop", "stop")):
+        cmd = f'PYTHONPATH="{pkg_root}" "{python}" -m ledger hook {which}'
+        groups = settings.setdefault("hooks", {}).setdefault(event, [])
+        if not any(h.get("command") == cmd for g in groups for h in g.get("hooks", [])):
+            groups.append({"hooks": [{"type": "command", "command": cmd}]})
     settings_path.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
 
     d = store.ledger_dir()
