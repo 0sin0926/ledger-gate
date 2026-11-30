@@ -1,0 +1,118 @@
+"""ledger.jsonl append-only 저장소.
+
+- 기존 줄은 절대 수정하지 않는다 (D-01). 정정도 새 레코드로 남긴다.
+- 읽기+ID 할당+추가를 하나의 파일 잠금 안에서 처리한다.
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import fcntl
+import json
+import os
+from pathlib import Path
+
+from . import gitutil
+
+TYPES = ("C", "D", "E", "R", "F")
+
+
+def ledger_dir() -> Path:
+    env = os.environ.get("LEDGER_DIR")
+    if env:
+        return Path(env)
+    return gitutil.toplevel() / ".ledger"
+
+
+def ledger_file() -> Path:
+    return ledger_dir() / "ledger.jsonl"
+
+
+def now() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def read_all(path: Path | None = None) -> list[dict]:
+    path = path or ledger_file()
+    if not path.exists():
+        return []
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                out.append(json.loads(line))
+    return out
+
+
+def _next_id(records: list[dict], rtype: str) -> str:
+    n = sum(1 for r in records if r["type"] == rtype and r.get("action", "open") == "open")
+    return f"{rtype}-{n + 1:02d}"
+
+
+def append(rtype: str, fields: dict, *, record_id: str | None = None) -> dict:
+    """레코드 하나를 추가하고 그 레코드를 돌려준다.
+
+    record_id 를 주면 그 ID를 그대로 쓴다 (C의 revise/close 처럼 같은 ID의 새 레코드).
+    """
+    if rtype not in TYPES:
+        raise ValueError(f"알 수 없는 레코드 종류: {rtype}")
+    path = ledger_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            f.seek(0)
+            records = [json.loads(l) for l in f.read().splitlines() if l.strip()]
+            rec = {"id": record_id or _next_id(records, rtype), "type": rtype, "ts": now()}
+            rec.update(fields)
+            f.seek(0, os.SEEK_END)
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+    return rec
+
+
+# ---- Contract 상태 계산 (레코드를 다시 읽어 매번 계산, 별도 가변 상태 없음) ----
+
+def contracts(records: list[dict] | None = None) -> dict[str, dict]:
+    """C-id -> 최신 상태 {id, version, status, goal, ...}"""
+    records = read_all() if records is None else records
+    state: dict[str, dict] = {}
+    for r in records:
+        if r["type"] != "C":
+            continue
+        action = r.get("action", "open")
+        if action == "open":
+            state[r["id"]] = {**r, "status": "open"}
+        elif action == "revise" and r["id"] in state:
+            state[r["id"]].update({k: v for k, v in r.items() if k not in ("action", "ts")})
+            state[r["id"]]["status"] = "open"
+        elif action == "close" and r["id"] in state:
+            state[r["id"]]["status"] = "closed"
+    return state
+
+
+def active_file() -> Path:
+    return ledger_dir() / "active"
+
+
+def active_contract() -> dict | None:
+    p = active_file()
+    if not p.exists():
+        return None
+    cid = p.read_text().strip()
+    c = contracts().get(cid)
+    if c and c["status"] == "open":
+        return c
+    return None
+
+
+def set_active(cid: str) -> None:
+    active_file().parent.mkdir(parents=True, exist_ok=True)
+    active_file().write_text(cid + "\n")
+
+
+def cref(c: dict) -> str:
+    return f"{c['id']}@v{c['version']}"

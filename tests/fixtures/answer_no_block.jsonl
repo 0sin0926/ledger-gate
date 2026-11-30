@@ -1,0 +1,4 @@
+{"type": "user", "message": {"role": "user", "content": "step __N__: calc 모듈에 함수 f__N__ 를 추가해 줘"}}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "파일을 수정하겠습니다."}, {"type": "tool_use", "id": "tu1", "name": "Edit", "input": {"file_path": "src/calc.py"}}]}}
+{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu1", "content": "ok"}]}}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "f__N__ 를 추가했습니다. 테스트도 통과합니다."}]}}

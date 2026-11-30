@@ -1,0 +1,4 @@
+#!/bin/sh
+# ledger CLI 래퍼: 패키지 설치 없이 저장소에서 바로 실행
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PYTHONPATH="$ROOT" exec python3 -m ledger "$@"
