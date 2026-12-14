@@ -30,6 +30,12 @@ BLOCK_RE = re.compile(r"```ledger[ \t]*\n(.*?)```", re.DOTALL)
 CREF_RE = re.compile(r"^(C-\d{2,})@v(\d+)$")
 D_FIELDS = ("what", "why")
 HOOK_MARK = "# ledger-gate hook"
+# 예전 버전이 쓰던 표식도 '우리 hook' 으로 본다 (다른 도구의 hook 으로 오인해 백업·체이닝하면 두 번 실행된다)
+OWN_MARKS = (HOOK_MARK, "# ledger-gate commit-msg")
+
+
+def _is_own(p: Path) -> bool:
+    return p.exists() and any(m in p.read_text(errors="ignore") for m in OWN_MARKS)
 
 REASON_MISSING = (
     "Ledger: 답변 마지막에 ```ledger 블록이 없습니다. 이번 답변에서 내린 결정을 "
@@ -259,8 +265,10 @@ def install(python: str, pkg_root: Path) -> dict:
     for name, args in GIT_HOOKS.items():
         hook = hooks_dir / name
         backup = hooks_dir / f"{name}.ledger-backup"
-        if hook.exists() and HOOK_MARK not in hook.read_text(errors="ignore"):
+        if hook.exists() and not _is_own(hook):
             hook.rename(backup)  # 기존 hook 은 지우지 않고 먼저 실행되도록 체이닝
+        if _is_own(backup):      # 예전 설치가 남긴 '자기 자신의 백업' 은 체이닝하지 않는다
+            backup.unlink()
         if name == "pre-push":   # pre-push 는 stdin 을 두 번 읽어야 하므로 임시 파일에 받아 둔다
             chain = (f'IN=$(mktemp); cat > "$IN"\n[ -x "{backup}" ] && {{ "{backup}" "$@" < "$IN" || exit $?; }}\n'
                      if backup.exists() else 'IN=$(mktemp); cat > "$IN"\n')

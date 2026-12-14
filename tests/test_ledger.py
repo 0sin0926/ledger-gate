@@ -317,6 +317,18 @@ class SelfInstallTest(unittest.TestCase):
             self.assertEqual(seen.read_text(), line)          # 기존 hook 도 같은 stdin 을 받았다
 
 
+class ReinstallTest(Base):
+    def test_old_ledger_hooks_are_not_chained(self):
+        hooks = Path(self.r.git("rev-parse", "--path-format=absolute", "--git-path", "hooks").stdout.strip())
+        legacy = "#!/bin/sh\n# ledger-gate commit-msg\nexit 0\n"
+        (hooks / "commit-msg").write_text(legacy)                 # 예전 표식의 자기 hook
+        (hooks / "pre-push.ledger-backup").write_text(legacy)     # 예전 재설치가 남긴 자기 백업
+        self.r.ledger("install-hooks")
+        self.assertFalse((hooks / "commit-msg.ledger-backup").exists())
+        self.assertFalse((hooks / "pre-push.ledger-backup").exists())
+        self.assertNotIn("ledger-backup", (hooks / "pre-push").read_text())
+
+
 class AttributionTest(Base):
     def test_agent_decisions_are_marked(self):
         self.open_contract()
