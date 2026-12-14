@@ -27,7 +27,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import brief, gate, gitutil, hooks, inspector, report, store
+from . import __version__, brief, gate, gitutil, hooks, inspector, report, store
 
 PKG_ROOT = Path(__file__).resolve().parent.parent
 
@@ -339,6 +339,7 @@ def cmd_stats(a) -> int:
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="ledger")
+    p.add_argument("--version", action="version", version=f"ledger-gate {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("install-hooks")

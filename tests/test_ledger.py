@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -360,6 +361,15 @@ class RoundOneFixesTest(Base):
         self.assertTrue(any("ledger 에 없는" in w for w in t["warnings"]))
         cov = json.loads(self.r.ledger("coverage", "--json").stdout)
         self.assertEqual((cov["with_C"], cov["fully_linked"]), (0, 0))
+
+
+class VersionTest(unittest.TestCase):
+    def test_version_flag_prints_package_version_matching_pyproject(self):
+        r = subprocess.run([LEDGER, "--version"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        version = re.search(r'^version = "([^"]+)"', pyproject, re.M).group(1)
+        self.assertEqual(r.stdout.strip(), f"ledger-gate {version}")
 
 
 if __name__ == "__main__":
