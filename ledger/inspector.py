@@ -66,17 +66,22 @@ def adapter_claude(prompt: str, cwd: Path, model: str | None, max_turns: int, ti
     if r.returncode != 0 and not r.stdout.strip():
         raise RuntimeError(f"claude 실행 실패: {r.stderr.strip()[:300]}")
     d = json.loads(r.stdout)
+    if d.get("is_error"):   # 인증 만료·한도 초과 등은 subtype=success 여도 is_error 로 온다
+        raise RuntimeError(f"claude 인스펙터 오류: {str(d.get('result'))[:200]}")
     return d.get("result", ""), {"session_id": d.get("session_id"), "cost_usd": d.get("total_cost_usd"),
-                                 "num_turns": d.get("num_turns"), "model": model or "claude-sonnet-5-5"}
+                                 "num_turns": d.get("num_turns"), "subtype": d.get("subtype"),
+                                 "model": model or "claude-sonnet-5-5"}
 
 
 def adapter_gemini(prompt: str, cwd: Path, model: str | None, max_turns: int, timeout: int) -> tuple[str, dict]:
     # 비대화형 -p 모드에서는 쓰기 도구가 승인 없이 실행되지 않는다(기본 승인 모드).
     cmd = ["gemini", "-p", prompt, "--output-format", "json"] + (["-m", model] if model else [])
     r = _run(cmd, cwd, timeout)
-    if r.returncode != 0:
+    if r.returncode != 0 and not r.stdout.strip().startswith("{"):
         raise RuntimeError(f"gemini 실행 실패: {(r.stderr or r.stdout).strip()[:300]}")
     d = json.loads(r.stdout)
+    if d.get("error"):
+        raise RuntimeError(f"gemini 인스펙터 오류: {str(d['error'].get('message'))[:200]}")
     return d.get("response", ""), {"model": model or "gemini-default", "stats": d.get("stats", {}).get("models")}
 
 
@@ -210,7 +215,14 @@ def run(spec: str | None, adapter: str = "claude", model: str | None = None,
         shutil.rmtree(wt.parent, ignore_errors=True)
     elapsed = round(time.perf_counter() - t0, 1)
 
-    parsed = parse_findings(text)
+    try:
+        parsed = parse_findings(text)
+    except ValueError:
+        # 실패도 기록한다 (비용이 들었고, 왜 실패했는지 사람이 봐야 한다). 라운드로는 세지 않는다.
+        store.append("R", {"kind": "inspect_failed", "adapter": adapter, **meta, "contracts": refs,
+                           "prompt_chars": len(prompt), "elapsed_s": elapsed, "raw": text})
+        raise ValueError(f"인스펙터 출력에서 findings JSON 을 찾지 못했습니다 "
+                         f"(subtype={meta.get('subtype')}, 출력 {len(text)}자, 앞부분: {text[:200]!r})")
     r = store.append("R", {
         "kind": "inspect", "adapter": adapter, **meta, "round": rnd, "range": [ctx["base"], ctx["tip"]],
         "commits": ctx["commits"], "contracts": refs, "verdict": parsed.get("verdict"),
