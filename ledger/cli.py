@@ -3,12 +3,18 @@
   ledger install-hooks
   ledger contract open --goal G --done-when X [--done-when Y] [--not-allowed Z] [--scope P]
   ledger contract use C-01 | revise C-01 [...] | close C-01 | list
+  ledger decision add --what W --why Y [--alt A] [--file F] [--commit X]
   ledger run-test -- <command...>
   ledger trace <commit> [--json]
   ledger coverage [--json]
-  ledger hook prompt          (Claude Code UserPromptSubmit hook, stdin JSON)
-  ledger hook stop            (Claude Code Stop hook, stdin JSON)
-  ledger hook commit-msg FILE (git commit-msg hook)
+  ledger brief
+  ledger inspect [A..B | commit] [--adapter claude|gemini|codex|fake] [--model M]
+  ledger finding list | decide F-01 accept|reject --why Y
+  ledger gate [A..B] [--ci]
+  ledger report [-o FILE]
+  ledger stats [--json]
+  ledger hook session-start | prompt | stop   (Claude Code hooks, stdin JSON)
+  ledger hook commit-msg FILE | pre-push      (git hooks)
 """
 from __future__ import annotations
 
@@ -21,7 +27,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import gitutil, hooks, store
+from . import brief, gate, gitutil, hooks, inspector, report, store
 
 PKG_ROOT = Path(__file__).resolve().parent.parent
 
@@ -76,8 +82,15 @@ def cmd_contract(a) -> int:
         store.append("C", fields, record_id=a.cid)
         print(f"{a.cid}@v{fields['version']} 로 개정")
     elif a.action == "close":
+        ref = store.cref(c)
+        # G2: 현재 버전에 대한 PASS E 가 있어야 닫을 수 있다
+        if not any(r["type"] == "E" and r["result"] == "PASS" and r.get("validated_against") == ref
+                   for r in store.read_all()):
+            print(f"{ref} 에 대한 PASS E 가 없어 닫을 수 없습니다 (G2). "
+                  f"`ledger contract use {a.cid}` 후 `ledger run-test -- <테스트>` 를 먼저 실행하세요.", file=sys.stderr)
+            return 1
         store.append("C", {"action": "close", "version": c["version"]}, record_id=a.cid)
-        print(f"{store.cref(c)} 닫힘")
+        print(f"{ref} 닫힘")
     return 0
 
 
@@ -173,7 +186,7 @@ def print_trace(t: dict) -> None:
 
 def cmd_coverage(a) -> int:
     """최종 지표: hook 설치 이후 커밋 중 C·D·E(PASS) 가 모두 연결된 비율."""
-    base = store.install_info().get("base_commit")
+    base = gate.base_commit()
     commits = gitutil.commits_between(base, gitutil.head())
     rows = [build_trace(c) for c in commits]
     n = len(rows)
@@ -202,6 +215,98 @@ def cmd_trace(a) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- decision / finding / inspect
+
+def cmd_decision(a) -> int:
+    active = store.active_contract()
+    commits = [gitutil.resolve(a.commit)] if a.commit else []
+    rec = store.append("D", {
+        "what": a.what, "why": a.why, "alternatives": a.alt or [], "files": a.file or [],
+        "decided_by": "human", "refs": [store.cref(active)] if active else [], "commits": commits,
+    })
+    where = f"커밋 {commits[0][:7]} 에 연결" if commits else "다음 커밋에 trailer 로 연결"
+    print(f"{rec['id']} 기록 ({where})")
+    return 0
+
+
+def cmd_finding(a) -> int:
+    if a.action == "list":
+        for f in store.findings().values():
+            if a.open and f["status"] != "open":
+                continue
+            print(f"{f['id']}\t{f['status']}\t[{f.get('severity')}] {f.get('issue')}  ({f.get('location')})")
+        return 0
+    if not a.fid or not a.decision or not a.why:
+        print("사용법: ledger finding decide F-01 accept|reject --why '이유'", file=sys.stderr)
+        return 2
+    try:
+        d = inspector.decide(a.fid, a.decision, a.why)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 1
+    print(f"{a.fid} → {a.decision} ({d['id']} 로 기록, 다음 커밋에 연결)")
+    return 0
+
+
+def cmd_inspect(a) -> int:
+    try:
+        res = inspector.run(a.range, adapter=a.adapter, model=a.model, max_chars=a.max_chars,
+                            max_rounds=a.max_rounds, max_turns=a.max_turns)
+    except (RuntimeError, ValueError) as e:
+        print(f"ledger inspect: {e}", file=sys.stderr)
+        return 1
+    print(f"{res['inspection']} 라운드 {res['round']} · 판정 {res['verdict']} · 지적 {len(res['findings'])}건"
+          + (" · 입력이 상한으로 잘림" if res["truncated"] else "")
+          + (" · 경고: 인스펙터가 사본을 바꿈" if res["worktree_changed"] else ""))
+    fs = store.findings()
+    for fid in res["findings"]:
+        f = fs[fid]
+        print(f"  {fid} [{f.get('severity')}] {f.get('issue')}  ({f.get('location')})")
+    if res["findings"]:
+        print("받을지 말지는 사람이 정합니다: ledger finding decide F-xx accept|reject --why '...'")
+    return 0
+
+
+def cmd_gate(a) -> int:
+    res = gate.check(a.range, ci=a.ci)
+    print(json.dumps(res, ensure_ascii=False, indent=2) if a.json else gate.format_result(res))
+    return 0 if res["ok"] else 1
+
+
+def cmd_report(a) -> int:
+    Path(a.output).write_text(report.build(), encoding="utf-8")
+    print(f"리포트: {a.output}")
+    return 0
+
+
+def cmd_stats(a) -> int:
+    """오버헤드 지표: hook 실행 시간, brief 길이, 인스펙터 비용."""
+    rs = [r for r in store.read_all() if r["type"] == "R"]
+
+    def avg(xs):
+        return round(sum(xs) / len(xs), 1) if xs else None
+    out = {}
+    for kind in ("session", "prompt", "round"):
+        ms = [r["elapsed_ms"] for r in rs if r.get("kind", "round") == kind and "elapsed_ms" in r]
+        out[f"{kind}_hook_ms_avg"] = avg(ms)
+        out[f"{kind}_hook_calls"] = len(ms)
+    briefs = [r["brief_chars"] for r in rs if r.get("kind") == "session"]
+    out["brief_chars_avg"] = avg(briefs)
+    rounds = [r for r in rs if r.get("kind", "round") == "round" and "outcome" in r]
+    out["stop_returned"] = sum(r["outcome"] == "returned" for r in rounds)
+    out["stop_rounds"] = len(rounds)
+    ins = [r for r in rs if r.get("kind") == "inspect"]
+    out["inspections"] = len(ins)
+    out["inspect_cost_usd"] = round(sum(r.get("cost_usd") or 0 for r in ins), 3)
+    out["inspect_seconds_avg"] = avg([r.get("elapsed_s") for r in ins if r.get("elapsed_s")])
+    if a.json:
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        for k, v in out.items():
+            print(f"{k}\t{v}")
+    return 0
+
+
 # ---------------------------------------------------------------- main
 
 def main(argv=None) -> int:
@@ -218,6 +323,42 @@ def main(argv=None) -> int:
     c.add_argument("--not-allowed", action="append")
     c.add_argument("--scope", action="append")
 
+    dc = sub.add_parser("decision")
+    dc.add_argument("action", choices=["add"])
+    dc.add_argument("--what", required=True)
+    dc.add_argument("--why", required=True)
+    dc.add_argument("--alt", action="append")
+    dc.add_argument("--file", action="append")
+    dc.add_argument("--commit")
+
+    fd = sub.add_parser("finding")
+    fd.add_argument("action", choices=["list", "decide"])
+    fd.add_argument("fid", nargs="?")
+    fd.add_argument("decision", nargs="?", choices=["accept", "reject"])
+    fd.add_argument("--why")
+    fd.add_argument("--open", action="store_true")
+
+    ip = sub.add_parser("inspect")
+    ip.add_argument("range", nargs="?")
+    ip.add_argument("--adapter", default="claude", choices=list(inspector.ADAPTERS))
+    ip.add_argument("--model")
+    ip.add_argument("--max-chars", type=int, default=inspector.DEFAULT_MAX_CHARS)
+    ip.add_argument("--max-rounds", type=int, default=inspector.DEFAULT_MAX_ROUNDS)
+    ip.add_argument("--max-turns", type=int, default=12)
+
+    gt = sub.add_parser("gate")
+    gt.add_argument("range", nargs="?")
+    gt.add_argument("--ci", action="store_true")
+    gt.add_argument("--json", action="store_true")
+
+    rp = sub.add_parser("report")
+    rp.add_argument("-o", "--output", default="ledger-report.html")
+
+    st = sub.add_parser("stats")
+    st.add_argument("--json", action="store_true")
+
+    sub.add_parser("brief")
+
     rt = sub.add_parser("run-test")
     rt.add_argument("command", nargs=argparse.REMAINDER)
 
@@ -229,7 +370,7 @@ def main(argv=None) -> int:
     cv.add_argument("--json", action="store_true")
 
     hk = sub.add_parser("hook")
-    hk.add_argument("which", choices=["prompt", "stop", "commit-msg"])
+    hk.add_argument("which", choices=["session-start", "prompt", "stop", "commit-msg", "pre-push"])
     hk.add_argument("file", nargs="?")
 
     a = p.parse_args(argv)
@@ -247,12 +388,22 @@ def main(argv=None) -> int:
         return cmd_trace(a)
     if a.cmd == "coverage":
         return cmd_coverage(a)
+    simple = {"decision": cmd_decision, "finding": cmd_finding, "inspect": cmd_inspect,
+              "gate": cmd_gate, "report": cmd_report, "stats": cmd_stats}
+    if a.cmd in simple:
+        return simple[a.cmd](a)
+    if a.cmd == "brief":
+        print(brief.build_brief())
+        return 0
     if a.cmd == "hook":
-        if a.which in ("prompt", "stop"):
-            fn = hooks.prompt_hook if a.which == "prompt" else hooks.stop_hook
+        if a.which in ("session-start", "prompt", "stop"):
+            fn = {"session-start": brief.session_start_hook, "prompt": hooks.prompt_hook,
+                  "stop": hooks.stop_hook}[a.which]
             out, code = fn(sys.stdin.read())
             if out:
                 print(out)
             return code
+        if a.which == "pre-push":
+            return gate.pre_push_hook(sys.stdin.read())
         return hooks.commit_msg_hook(a.file)
     return 1
