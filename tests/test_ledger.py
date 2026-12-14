@@ -237,6 +237,54 @@ class ReportTest(Base):
         self.assertEqual((cov["commits"], cov["fully_linked"]), (1, 1))
 
 
+class RoundTwoFixesTest(Base):
+    def test_ci_base_is_pinned_to_first_config(self):
+        self.open_contract()
+        self.r.git("add", "-f", ".ledger-gate.json")
+        self.r.git("commit", "-q", "-m", "ci 설정")
+        self.r.commit(text="x = 7\n", msg="우회", extra=("--no-verify",))
+        head = self.r.git("rev-parse", "HEAD").stdout.strip()
+        (self.r.dir / ".ledger-gate.json").write_text(json.dumps({"base_commit": head}))   # 범위를 0개로 만들려는 시도
+        self.r.git("add", "-f", ".ledger-gate.json")
+        self.r.git("commit", "-q", "-m", "기준 옮김")
+        out = self.r.ledger("gate", "--ci", check=False)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("base_commit 을 바꿈", out.stdout)
+        self.assertIn("trailer 없음", out.stdout)              # 우회 커밋도 여전히 검사된다
+
+    def test_missing_cli_is_recorded(self):
+        import shutil
+        if shutil.which("codex"):
+            self.skipTest("codex 가 설치돼 있음")
+        self.open_contract()
+        self.r.commit()
+        r = self.r.ledger("inspect", "--adapter", "codex", check=False)
+        self.assertEqual(r.returncode, 1)
+        f = [x for x in self.r.records() if x.get("kind") == "inspect_failed"][-1]
+        self.assertIn("CLI 를 찾을 수 없음", f["error"])
+
+    def test_hooks_off_only_silences_claude_hooks(self):
+        self.open_contract()
+        env = {"LEDGER_HOOKS_OFF": "1"}
+        for which, payload in (("session-start", {"session_id": "s"}), ("prompt", {"session_id": "s"}),
+                               ("stop", {"session_id": "s", "last_assistant_message": "블록 없음"})):
+            r = self.r.ledger("hook", which, stdin=json.dumps(payload), env=env)
+            self.assertEqual(r.stdout, "", which)
+        self.assertFalse([x for x in self.r.records() if x["type"] == "R" and x.get("kind") != "install"])
+        # git 의 commit-msg 는 LEDGER_HOOKS_OFF 여도 그대로 동작한다 (금지 조건)
+        r = subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "e"], cwd=self.r.dir, capture_output=True,
+                           text=True, env={**{k: v for k, v in os.environ.items() if k not in AGENT_ENV}, **env})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Ledger-Contract: C-01@v1", self.r.git("log", "-1", "--format=%(trailers)").stdout)
+
+    def test_gate_g2_checks_test_command_of_evidence(self):
+        self.r.ledger("contract", "open", "--goal", "g", "--test", "true")
+        self.r.commit()
+        self.r.ledger("run-test", "--", "true")
+        self.r.ledger("contract", "close", "C-01")
+        self.assertNotIn("✗ G2", self.r.ledger("gate", check=False).stdout)
+
+
 class SelfInstallTest(unittest.TestCase):
     """도구 저장소 자신에 설치(dogfooding)할 때는 개인 경로 없이 상대 명령을 쓴다."""
 

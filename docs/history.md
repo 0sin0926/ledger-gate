@@ -79,3 +79,18 @@
 - **F-06.** 범위 계산이 실패하면 Gate 가 "커밋 0개 검사: 통과" 로 끝났다. 이제는 막는다(G0).
 
 반영하던 중에 한 가지를 더 발견했다. 지적에 대한 결정 D 가 반영 커밋의 trailer 에 붙지 않았다. 결정이 검사 대상 Contract 를 가리키는데, 반영은 새 Contract 에서 했기 때문이다 (D-35 로 수정).
+
+### 실제 Claude Code 세션으로 한 번 더
+
+픽스처가 아닌 실제 세션(`claude -p`, Haiku 5.5)에게 C-08(`ledger --version` 추가)을 맡겼다. 다음이 모두 실제 hook 으로 동작했다.
+
+- SessionStart 가 brief(930자)를 넣었다.
+- 에이전트가 커밋했고, commit-msg 가 `Ledger-Contract: C-08@v1` 을 붙였다.
+- 에이전트가 직접 `run-test` 로 E-12 PASS 를 남겼다.
+- Stop hook 이 답변 끝 블록을 D-38 로 기록해 그 턴의 커밋에 연결했다.
+
+에이전트는 최종 답변에 "커밋 메시지에는 Ledger trailer 가 없습니다" 라고 썼다. 실제로는 Contract trailer 가 붙어 있었다. 에이전트의 자기 보고를 믿지 않고 기록으로 확인해야 하는 이유를 보여 주는 작은 예다.
+
+### 자기 인스펙션 Round 2 (Follow-up)
+
+첫 시도에서는 인스펙터 세션 안에서 이 저장소의 Stop hook 이 돌아 답변이 반송되는 바람에 실패했다. 원인을 고친 뒤 다시 돌려 11건(high 1)을 받았다 ([원문](inspection/self-round2.md)). 10건은 받고, 병합 커밋 검사(F-19)는 백로그로 두었다. 같은 Contract 의 라운드 상한(2)에 닿아 Round 3 은 하지 않았다.

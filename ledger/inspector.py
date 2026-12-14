@@ -56,6 +56,18 @@ PROMPT = """당신은 독립 인스펙터다. 아래 Contract(정한 것)와 변
 
 # ---------------------------------------------------------------- adapters
 
+class AdapterError(RuntimeError):
+    """어댑터 단계 실패. output 에 CLI 의 stdout/stderr 앞부분을 담아 R(inspect_failed)에 남긴다."""
+
+    def __init__(self, msg: str, output: str = ""):
+        super().__init__(msg)
+        self.output = output
+
+
+def _out(r: subprocess.CompletedProcess) -> str:
+    return f"[stdout]\n{(r.stdout or '')[:2000]}\n[stderr]\n{(r.stderr or '')[:1000]}"
+
+
 def _run(cmd: list[str], cwd: Path, timeout: int) -> subprocess.CompletedProcess:
     # 검사 대상 사본에도 .claude/settings.json 이 있으면 인스펙터 세션 안에서 Ledger hook 이 돈다
     # (Stop hook 이 ledger 블록 없는 답변을 반송해 JSON 대신 빈 블록이 최종 출력이 됨). 인스펙터에서는 끈다.
@@ -69,10 +81,13 @@ def adapter_claude(prompt: str, cwd: Path, model: str | None, max_turns: int, ti
            "--disallowedTools", *DENIED_TOOLS, "--max-turns", str(max_turns), "--output-format", "json"]
     r = _run(cmd, cwd, timeout)
     if r.returncode != 0 and not r.stdout.strip():
-        raise RuntimeError(f"claude 실행 실패: {r.stderr.strip()[:300]}")
-    d = json.loads(r.stdout)
+        raise AdapterError(f"claude 실행 실패: {r.stderr.strip()[:300]}", _out(r))
+    try:
+        d = json.loads(r.stdout)
+    except json.JSONDecodeError as e:
+        raise AdapterError(f"claude 출력이 JSON 이 아님: {e}", _out(r)) from e
     if d.get("is_error"):   # 인증 만료·한도 초과 등은 subtype=success 여도 is_error 로 온다
-        raise RuntimeError(f"claude 인스펙터 오류: {str(d.get('result'))[:200]}")
+        raise AdapterError(f"claude 인스펙터 오류: {str(d.get('result'))[:300]}", _out(r))
     return d.get("result", ""), {"session_id": d.get("session_id"), "cost_usd": d.get("total_cost_usd"),
                                  "num_turns": d.get("num_turns"), "subtype": d.get("subtype"),
                                  "model": model or "claude-sonnet-5-5"}
@@ -94,7 +109,7 @@ def adapter_codex(prompt: str, cwd: Path, model: str | None, max_turns: int, tim
     cmd = ["codex", "exec", "--json", "-s", "read-only"] + (["-m", model] if model else []) + [prompt]
     r = _run(cmd, cwd, timeout)
     if r.returncode != 0:
-        raise RuntimeError(f"codex 실행 실패: {(r.stderr or r.stdout).strip()[:300]}")
+        raise AdapterError(f"codex 실행 실패: {(r.stderr or r.stdout).strip()[:300]}", _out(r))
     text = ""
     for line in r.stdout.splitlines():   # JSONL 이벤트 중 마지막 에이전트 메시지
         try:
@@ -225,7 +240,7 @@ def run(spec: str | None, adapter: str = "claude", model: str | None = None,
         kind = {"TimeoutExpired": "타임아웃", "FileNotFoundError": "CLI 를 찾을 수 없음",
                 "JSONDecodeError": "CLI 출력이 JSON 이 아님"}.get(type(e).__name__, "어댑터 오류")
         store.append("R", {"kind": "inspect_failed", "adapter": adapter, "stage": "adapter", "contracts": refs,
-                           "error": f"{kind}: {e}"[:2000], "prompt_chars": len(prompt),
+                           "error": f"{kind}: {e}"[:2000], "output": getattr(e, "output", ""), "prompt_chars": len(prompt),
                            "elapsed_s": round(time.perf_counter() - t0, 1)})
         raise RuntimeError(f"{kind}: {str(e)[:300]}") from e
     finally:

@@ -32,11 +32,39 @@ def base_commit() -> str | None:
     return store.install_info().get("base_commit") or repo_config().get("base_commit")
 
 
-def commits_for(spec: str | None) -> list[str]:
+def pinned_base() -> tuple[str | None, list[str]]:
+    """CI 용 기준 커밋: .ledger-gate.json 이 처음 커밋된 버전의 값으로 고정한다.
+
+    PR 이 이 파일의 base_commit 을 HEAD 로 바꿔 검사 범위를 0개로 만드는 것을 막는다.
+    (첫 값, 그 뒤 값을 바꾼 커밋 목록)
+    """
+    try:
+        adds = gitutil.git("log", "--diff-filter=A", "--format=%H", "--", CONFIG).split()
+    except RuntimeError:
+        adds = []
+    if not adds:
+        return repo_config().get("base_commit"), []
+    first = adds[-1]
+    try:
+        base = json.loads(gitutil.git("show", f"{first}:{CONFIG}")).get("base_commit")
+    except (RuntimeError, ValueError):
+        return repo_config().get("base_commit"), []
+    changed = []
+    for c in gitutil.git("log", "--format=%H", f"{first}..HEAD", "--", CONFIG).split():
+        try:
+            v = json.loads(gitutil.git("show", f"{c}:{CONFIG}")).get("base_commit")
+        except (RuntimeError, ValueError):
+            v = None
+        if v != base:
+            changed.append(c)
+    return base, changed
+
+
+def commits_for(spec: str | None, base: str | None = None) -> list[str]:
     if spec and ".." in spec:
         a, b = spec.split("..", 1)
         return gitutil.commits_between(a or None, b or "HEAD")
-    return gitutil.commits_between(base_commit(), spec or gitutil.head())
+    return gitutil.commits_between(base or base_commit(), spec or gitutil.head())
 
 
 def _in_scope(path: str, scope: list[str]) -> bool:
@@ -57,17 +85,35 @@ def closing_evidence(records: list[dict], c: dict, tree: str | None) -> dict | N
     return None
 
 
+_TREES: set | None = None
+
+
+def _tree_in_history(tree: str | None) -> bool:
+    global _TREES
+    if _TREES is None:
+        _TREES = set(gitutil.git("log", "--all", "--format=%T").split())
+    return tree in _TREES
+
+
 def check(spec: str | None = None, ci: bool = False) -> dict:
     violations: list[dict] = []
 
     def bad(rule, target, msg):
         violations.append({"rule": rule, "target": target, "message": msg})
 
+    moved = []
     try:
-        commits = commits_for(spec)
+        if ci:
+            base, moved = pinned_base()
+            commits = commits_for(spec, base)
+        else:
+            commits = commits_for(spec)
     except Exception as e:   # 범위를 못 구하면 '0개 통과' 가 아니라 막는다 (fail closed)
         bad("G0", spec or "(기본 범위)", f"검사 범위를 계산할 수 없음: {str(e)[:200]}")
         return {"commits": 0, "rules": ["G0"], "violations": violations, "ok": False}
+
+    for c in moved:
+        bad("G1", c[:7], f"{CONFIG} 의 base_commit 을 바꿈 — CI 는 처음 값으로 검사한다 (기준 변경은 사람이 직접 판단)")
 
     records = [] if ci else store.read_all()
     cs = store.contracts(records) if not ci else {}
@@ -95,9 +141,19 @@ def check(spec: str | None = None, ci: bool = False) -> dict:
             ref = store.cref(c)
             close = next((r for r in reversed(records)
                           if r["type"] == "C" and r["id"] == c["id"] and r.get("action") == "close"), {})
+            if "evidence" not in close:
+                # 이전 형식(증빙을 기록하지 않던 close): 예전 규칙 — 현재 버전에 대한 PASS E 가 있는가
+                if not any(r["type"] == "E" and r["result"] == "PASS" and r.get("validated_against") == ref
+                           for r in records):
+                    bad("G2", ref, "닫혔지만 현재 버전에 대한 PASS E 가 없음 (이전 형식 close)")
+                continue
             e = next((r for r in records if r["type"] == "E" and r["id"] == close.get("evidence")), None)
             if not e or e["result"] != "PASS" or e.get("validated_against") != ref or e.get("tree") != close.get("tree"):
-                bad("G2", ref, "닫혔지만 닫을 때의 코드(tree)에 대한 현재 버전 PASS E 가 없음")
+                bad("G2", ref, "닫을 때 근거로 남긴 E 가 PASS·현재 버전·같은 tree 가 아님")
+            elif c.get("test") and " ".join(e.get("cmd", [])) != c["test"]:
+                bad("G2", ref, f"근거 E 의 명령이 Contract 의 테스트 명령 `{c['test']}` 와 다름")
+            elif not _tree_in_history(e.get("tree")):
+                bad("G2", ref, f"근거 E 의 tree {str(e.get('tree'))[:7]} 가 어떤 커밋의 내용과도 같지 않음")
         # G3
         for f in store.findings(records).values():
             if f["status"] == "open":

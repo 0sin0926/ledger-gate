@@ -65,7 +65,7 @@ Claude Code 같은 에이전트와 작업하면 **코드와 커밋은 남지만 
 ```sh
 git clone https://github.com/0sin0926/ledger-gate.git
 cd ledger-gate
-sh tests/run_all.sh          # 기능 테스트 23개 + 첫 마일스톤 판정 (네트워크·API 호출 없음)
+sh tests/run_all.sh          # 기능 테스트 + 첫 마일스톤 판정 (네트워크·API 호출 없음)
 sh docs/demo.sh              # 위 데모 화면을 임시 폴더에서 그대로 재현
 ```
 
@@ -157,11 +157,17 @@ ledger report -o report.html && ledger coverage && ledger stats
 | 지표 | 목표 | 결과 |
 |---|---|---|
 | 추적성 커버리지 (설치 이후 커밋 중 C·D·PASS E 모두 연결) | ≥ 95% | 이 저장소 **100%** (docs/metrics.md 의 최종 커밋 수 기준) |
-| 인스펙터 탐지율 — 테스트는 통과하지만 Contract 를 어긴 심은 결함 10개 | — | 튜닝 세트 3회·held-out 세트 3회 모두 **수동 확인 10/10**, 자동 엄격 채점 8~10/10 |
+| 인스펙터 탐지율 — 테스트는 통과하지만 Contract 를 어긴 심은 결함 10개 | — | 자동 엄격 채점 튜닝 세트 9·9·9/10, **held-out 세트 8·10·8/10**. 자동이 놓친 건 모두 줄 번호만 어긋난 경우였고, 구현 에이전트가 원문을 읽어 확인하면 6회 모두 10/10 (사람 재확인 전) |
 | hook 지연 (프로세스 시작 포함, 중앙값) | 체감 없음 | SessionStart 157ms · UserPromptSubmit 117ms · Stop 197ms |
 | 인스펙터 비용 | — | 결함 실험 1회 약 $0.11·18초, 이 저장소 W3~W6 전체 검사 $1.32·166초 |
 
-자기 저장소 인스펙션 Round 1 은 **테스트가 모두 통과한 상태에서 12건**을 찾았다. 예: 인스펙터 프롬프트에 금지 조건이 아예 들어가지 않는데 "금지 조건을 확인하라" 고만 지시하고 있었다(F-03). 에이전트가 CLI 로 남긴 결정이 전부 `human` 으로 기록되고 있었다(F-10). 모두 반영했다 (커밋 `f4d4aed`).
+자기 저장소 인스펙션은 **테스트가 모두 통과한 상태에서** Round 1 12건, Round 2 11건을 찾았다 ([Round 1 원문](docs/inspection/self-round1.md), [Round 2 원문](docs/inspection/self-round2.md)).
+
+- 인스펙터 프롬프트에 금지 조건이 아예 들어가지 않는데 "금지 조건을 확인하라" 고만 지시하고 있었다 (F-03).
+- 에이전트가 CLI 로 남긴 결정이 전부 `human` 으로 기록되고 있었다 (F-10).
+- PR 이 `.ledger-gate.json` 의 기준 커밋을 옮기면 CI 검사 범위가 0개가 될 수 있었다 (F-16).
+
+Round 2 의 첫 시도는 인스펙터 세션 안에서 이 저장소의 Stop hook 이 돌아 실패했다. 그 실패가 "지적 0건" 으로 넘어가지 않고 원문이 남은 덕분에 원인을 찾았다. 실제 Claude Code 세션(Haiku)으로도 기능 하나(`--version`)를 만들게 해서, hook 들이 픽스처가 아닌 실제 세션에서 도는 것을 확인했다 ([개발 흐름](docs/history.md)).
 
 ## 구조
 
@@ -179,6 +185,7 @@ docs/          demo.sh · metrics.md · history.md · images/
 - **CI 는 G1 만 본다.** `.ledger/` 를 git 에 올리지 않으므로 CI 에는 C·E·F 레코드가 없다. G2~G4 는 로컬 pre-push 에서만 검사되고, `git push --no-verify` 로 건너뛸 수 있다. 그래도 그렇게 올라간 커밋에 trailer 가 없으면 CI 의 G1 이 잡는다.
 - **ledger 는 저장소를 따라가지 않는다.** 새로 clone 하면 trace 할 기록이 없다. 팀 공유는 범위 밖이다.
 - **인스펙터 줄 번호는 틀릴 수 있다** (실험에서 3~20줄 어긋남). 지적의 내용으로 판단한다. 탐지율 실험은 결함 20개 · 6회 실행 규모이고, 결함을 심은 사람과 채점 키워드를 만든 사람이 같다.
+- **병합 커밋은 G1 에서 건너뛴다.** `--no-verify` 로 만든 병합 커밋이나 충돌 해결 내용은 검사하지 않는다 (Round 2 F-19, 백로그).
 - 인스펙터 어댑터 중 실제로 끝까지 돌려 본 것은 `claude` 뿐이다. `gemini` 는 API Key 없는 로그인 방식이 막혀 확인하지 못했고, `codex` 는 설치하지 않아 확인하지 못했다.
 - D.commits 는 커밋 해시로 저장한다. amend/rebase 로 해시가 바뀌면 그 D 는 trace 에서 빠진다 (trailer 로 붙은 D 는 유지).
 - `pip install .` 은 수동으로만 확인했다 (빌드 격리에 네트워크가 필요해 자동 테스트에서 뺐다).
