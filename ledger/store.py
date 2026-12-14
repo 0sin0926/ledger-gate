@@ -31,6 +31,17 @@ def now() -> str:
     return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
 
 
+AGENT_ENV = ("CLAUDECODE", "AI_AGENT", "CODEX_SANDBOX", "GEMINI_CLI")
+
+
+def actor() -> str:
+    """이 명령을 실행한 주체. 에이전트(Claude Code 등)의 도구 실행 안이면 'agent'.
+
+    에이전트가 환경 변수를 지우면 속일 수 있다 — 규칙 수준의 구분이다 (README 한계 참고).
+    """
+    return "agent" if any(os.environ.get(k) for k in AGENT_ENV) else "human"
+
+
 def read_all(path: Path | None = None) -> list[dict]:
     path = path or ledger_file()
     if not path.exists():
@@ -41,6 +52,17 @@ def read_all(path: Path | None = None) -> list[dict]:
             line = line.strip()
             if line:
                 out.append(json.loads(line))
+    # 기록은 고치지 않는다(append-only). 주체 정정 R 이 있으면 읽을 때 반영하고 원래 값을 남긴다.
+    fixes = {}
+    for r in out:
+        if r["type"] == "R" and r.get("kind") == "attribution":
+            for i in r.get("ids", []):
+                fixes[i] = (r["decided_by"], r["id"])
+    if fixes:
+        for r in out:
+            if r["type"] == "D" and r.get("id") in fixes and "what" in r:
+                r["decided_by_recorded"] = r.get("decided_by")
+                r["decided_by"], r["attribution_fix"] = fixes[r["id"]]
     return out
 
 

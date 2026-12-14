@@ -89,5 +89,5 @@ def commits_between(base: str | None, tip: str | None) -> list[str]:
     if not tip:
         return []
     rng = f"{base}..{tip}" if base else tip
-    out = git("rev-list", "--reverse", rng, check=False)
+    out = git("rev-list", "--reverse", rng)   # 실패하면 예외 — 빈 범위로 넘기지 않는다
     return out.split()

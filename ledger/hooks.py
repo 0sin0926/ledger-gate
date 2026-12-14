@@ -220,10 +220,11 @@ def commit_msg_hook(msg_path: str) -> int:
         return 1
     ref = store.cref(active)
     linked = set(gitutil.all_trailer_values("Ledger-Decision"))
+    # 활성 Contract 의 결정 + 지적에 대한 결정(지적 반영은 보통 새 Contract 에서 하므로 Contract 와 무관하게 붙인다)
     pending = [
         r["id"] for r in records
         if r["type"] == "D" and r["id"] not in linked and not r.get("commits")
-        and any(x.split("@")[0] == active["id"] for x in r.get("refs", []))
+        and (r.get("finding") or any(x.split("@")[0] == active["id"] for x in r.get("refs", [])))
     ]
     args = ["interpret-trailers", "--in-place", "--trailer", f"Ledger-Contract: {ref}"]
     if pending:

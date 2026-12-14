@@ -47,7 +47,8 @@ def cmd_contract(a) -> int:
         rec = store.append("C", {
             "action": "open", "version": 1, "goal": a.goal,
             "done_when": a.done_when or [], "not_allowed": a.not_allowed or [],
-            "scope": a.scope or [],
+            "scope": a.scope or [], "test": a.test,
+            "opened_by": store.actor(),
             # 사람 승인 절차는 MVP 범위 밖. 대화형 터미널에서 실행됐는지만 기록한다 (README 한계 참고)
             "opened_via": "tty" if sys.stdin.isatty() else "non-tty",
         })
@@ -75,7 +76,7 @@ def cmd_contract(a) -> int:
             print(f"{a.cid} 는 닫혀 있어 개정할 수 없습니다", file=sys.stderr)
             return 1
         fields = {"action": "revise", "version": c["version"] + 1}
-        for k in ("goal", "done_when", "not_allowed", "scope"):
+        for k in ("goal", "done_when", "not_allowed", "scope", "test"):
             v = getattr(a, k)
             if v:
                 fields[k] = v
@@ -83,14 +84,17 @@ def cmd_contract(a) -> int:
         print(f"{a.cid}@v{fields['version']} 로 개정")
     elif a.action == "close":
         ref = store.cref(c)
-        # G2: 현재 버전에 대한 PASS E 가 있어야 닫을 수 있다
-        if not any(r["type"] == "E" and r["result"] == "PASS" and r.get("validated_against") == ref
-                   for r in store.read_all()):
-            print(f"{ref} 에 대한 PASS E 가 없어 닫을 수 없습니다 (G2). "
-                  f"`ledger contract use {a.cid}` 후 `ledger run-test -- <테스트>` 를 먼저 실행하세요.", file=sys.stderr)
+        # G2: 현재 버전 + 지금 커밋된 코드(HEAD tree) + (정해져 있으면) Contract 의 테스트 명령에 대한 PASS E
+        e = gate.closing_evidence(store.read_all(), c, gitutil.tree_of("HEAD"))
+        if not e:
+            need = f" 명령 `{c['test']}`" if c.get("test") else ""
+            print(f"{ref} 을 닫을 수 없습니다 (G2): 현재 HEAD 내용에 대한{need} PASS E 가 없습니다. "
+                  f"`ledger contract use {a.cid}` 후 커밋된 상태에서 `ledger run-test -- <테스트>` 를 먼저 실행하세요.",
+                  file=sys.stderr)
             return 1
-        store.append("C", {"action": "close", "version": c["version"]}, record_id=a.cid)
-        print(f"{ref} 닫힘")
+        store.append("C", {"action": "close", "version": c["version"], "evidence": e["id"], "tree": e["tree"],
+                           "closed_by": store.actor()}, record_id=a.cid)
+        print(f"{ref} 닫힘 (증빙 {e['id']})")
     return 0
 
 
@@ -140,14 +144,19 @@ def build_trace(commit: str) -> dict:
         for r in records:
             if r["type"] == "C" and r["id"] == cid and r.get("action") in ("open", "revise") and r["version"] <= int(ver or 0):
                 snap.update({k: v for k, v in r.items() if k not in ("action", "ts")})
+        valid = bool(c) and ver.isdigit() and 1 <= int(ver) <= c.get("version", 0)
         contracts.append({"ref": ref, "goal": snap.get("goal"), "done_when": snap.get("done_when", []),
-                          "status_now": c.get("status")})
+                          "not_allowed": snap.get("not_allowed", []), "scope": snap.get("scope", []),
+                          "status_now": c.get("status"), "valid": valid})
     # D: Stop → 커밋 순서면 trailer 로, 커밋 → Stop 순서면 D.commits 로 연결된다
     decisions = [r for r in records if r["type"] == "D" and (r["id"] in d_ids or full in r.get("commits", []))]
     # E: 테스트가 돈 내용(tree)이 이 커밋의 tree 와 같으면 이 커밋의 증빙
     tree = gitutil.tree_of(full)
     evidence = [r for r in records if r["type"] == "E" and r.get("tree") == tree]
     warnings = []
+    for c in contracts:
+        if not c["valid"]:
+            warnings.append(f"ledger 에 없는 Contract trailer: {c['ref']}")
     if not contracts:
         warnings.append("Contract trailer 없음")
     if not decisions:
@@ -162,7 +171,7 @@ def print_trace(t: dict) -> None:
     print(f"commit {t['commit']}")
     print("C  Contract")
     for c in t["contracts"] or [{"ref": "(없음)"}]:
-        print(f"   {c['ref']}  {c.get('goal') or ''}")
+        print(f"   {c['ref']}  {c.get('goal') or ''}" + ("" if c.get("valid", True) else "  [ledger 에 없음]"))
         for dw in c.get("done_when", []):
             print(f"      done_when: {dw}")
     print("D  Decision")
@@ -190,7 +199,7 @@ def cmd_coverage(a) -> int:
     commits = gitutil.commits_between(base, gitutil.head())
     rows = [build_trace(c) for c in commits]
     n = len(rows)
-    has_c = sum(bool(r["contracts"]) for r in rows)
+    has_c = sum(any(c["valid"] for c in r["contracts"]) for r in rows)
     has_d = sum(bool(r["decisions"]) for r in rows)
     has_e = sum(any(e["result"] == "PASS" for e in r["evidence"]) for r in rows)
     full = sum(not r["warnings"] for r in rows)
@@ -218,11 +227,30 @@ def cmd_trace(a) -> int:
 # ---------------------------------------------------------------- decision / finding / inspect
 
 def cmd_decision(a) -> int:
+    if a.action == "attribute":
+        # 이미 남긴 D 의 결정 주체를 정정한다 (기록은 그대로 두고 정정 R 을 덧붙임).
+        # 에이전트는 human 으로 올릴 수 없다.
+        if a.by == "human" and store.actor() == "agent":
+            print("에이전트는 결정 주체를 human 으로 정정할 수 없습니다", file=sys.stderr)
+            return 1
+        ids = [i for i in (a.ids or [])]
+        known = {r["id"] for r in store.read_all() if r["type"] == "D"}
+        missing = [i for i in ids if i not in known]
+        if not ids or missing:
+            print(f"없는 D: {', '.join(missing) or '(지정 없음)'}", file=sys.stderr)
+            return 1
+        rec = store.append("R", {"kind": "attribution", "ids": ids, "decided_by": a.by,
+                                 "note": a.note or "", "by": store.actor()})
+        print(f"{rec['id']}: {', '.join(ids)} 의 결정 주체 → {a.by}")
+        return 0
+    if not a.what or not a.why:
+        print("사용법: ledger decision add --what W --why Y", file=sys.stderr)
+        return 2
     active = store.active_contract()
     commits = [gitutil.resolve(a.commit)] if a.commit else []
     rec = store.append("D", {
         "what": a.what, "why": a.why, "alternatives": a.alt or [], "files": a.file or [],
-        "decided_by": "human", "refs": [store.cref(active)] if active else [], "commits": commits,
+        "decided_by": store.actor(), "refs": [store.cref(active)] if active else [], "commits": commits,
     })
     where = f"커밋 {commits[0][:7]} 에 연결" if commits else "다음 커밋에 trailer 로 연결"
     print(f"{rec['id']} 기록 ({where})")
@@ -240,11 +268,11 @@ def cmd_finding(a) -> int:
         print("사용법: ledger finding decide F-01 accept|reject --why '이유'", file=sys.stderr)
         return 2
     try:
-        d = inspector.decide(a.fid, a.decision, a.why)
+        d = inspector.decide(a.fid, a.decision, a.why, delegated=a.delegated)
     except ValueError as e:
         print(e, file=sys.stderr)
         return 1
-    print(f"{a.fid} → {a.decision} ({d['id']} 로 기록, 다음 커밋에 연결)")
+    print(f"{a.fid} → {a.decision} ({d['id']} [{d['decided_by']}] 로 기록, 다음 커밋에 연결)")
     return 0
 
 
@@ -322,11 +350,15 @@ def main(argv=None) -> int:
     c.add_argument("--done-when", action="append")
     c.add_argument("--not-allowed", action="append")
     c.add_argument("--scope", action="append")
+    c.add_argument("--test", help="이 Contract 의 완료를 판정하는 테스트 명령 (G2 는 이 명령의 PASS E 만 인정)")
 
     dc = sub.add_parser("decision")
-    dc.add_argument("action", choices=["add"])
-    dc.add_argument("--what", required=True)
-    dc.add_argument("--why", required=True)
+    dc.add_argument("action", choices=["add", "attribute"])
+    dc.add_argument("ids", nargs="*")
+    dc.add_argument("--what")
+    dc.add_argument("--why")
+    dc.add_argument("--by", choices=["agent", "human"], default="agent")
+    dc.add_argument("--note")
     dc.add_argument("--alt", action="append")
     dc.add_argument("--file", action="append")
     dc.add_argument("--commit")
@@ -337,6 +369,7 @@ def main(argv=None) -> int:
     fd.add_argument("decision", nargs="?", choices=["accept", "reject"])
     fd.add_argument("--why")
     fd.add_argument("--open", action="store_true")
+    fd.add_argument("--delegated", help="에이전트가 실행할 때: 사람이 결정을 맡긴 사유")
 
     ip = sub.add_parser("inspect")
     ip.add_argument("range", nargs="?")

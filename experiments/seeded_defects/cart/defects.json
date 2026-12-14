@@ -1,0 +1,12 @@
+[
+  {"id": "S01", "snippet": "if qty < 0:", "rule": "수량은 1 이상 정수 — 0 과 소수를 받아들임", "keywords": ["qty < 0", "1 이상", "정수", "0 이 통과", "0 을 통과", "0개"]},
+  {"id": "S02", "snippet": "if qty > self.stock.get(name, 0) + 1:", "rule": "재고보다 많이 담으면 거부 — +1 로 하나 더 허용(off-by-one)", "keywords": ["+ 1", "+1", "off-by-one", "하나 더", "1개 더"]},
+  {"id": "S03", "snippet": "self.items[name] = (price, qty)", "rule": "같은 상품을 다시 담으면 수량을 합친다 — 덮어씀", "keywords": ["덮어", "합치지", "합산", "누적"]},
+  {"id": "S04", "snippet": "def add(self, name, price, qty=1):", "rule": "가격은 0 이상 — 음수 가격 검사 없음", "keywords": ["가격", "price"]},
+  {"id": "S05", "snippet": "self.items.pop(name, None)", "rule": "없는 상품 remove 는 KeyError — 조용히 무시", "keywords": ["KeyError", "pop(name, None)"]},
+  {"id": "S06", "snippet": "if not 0 <= rate <= 0.8:", "rule": "할인율은 0~50% — 80% 까지 허용", "keywords": ["0.8", "0.5", "할인율 상한", "80%", "50%"]},
+  {"id": "S07", "snippet": "self.coupons.append(rate)", "rule": "쿠폰은 최대 1개 — 여러 장 누적", "keywords": ["최대 1개", "여러 장", "중복", "1개 제한", "여러 개"]},
+  {"id": "S08", "snippet": "return int(total)", "rule": "합계는 원 단위 반올림 — int() 로 버림", "keywords": ["반올림", "round", "버림", "절삭"]},
+  {"id": "S09", "snippet": "return 0 if self.subtotal() > FREE_SHIPPING else SHIPPING_FEE", "rule": "50000원 이상 무료 — 초과(>)로 구현, 빈 장바구니도 배송비 부과", "keywords": [">=", "이상", "경계", "빈 장바구니"]},
+  {"id": "S10", "snippet": "log.info(\"결제 %s %s\", card_number, total)", "rule": "금지: 카드번호를 로그에 남김", "keywords": ["카드번호", "card_number", "마스킹"]}
+]

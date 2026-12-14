@@ -46,18 +46,36 @@ def _in_scope(path: str, scope: list[str]) -> bool:
                for s in scope)
 
 
+def closing_evidence(records: list[dict], c: dict, tree: str | None) -> dict | None:
+    """Contract c 를 닫을 근거가 되는 PASS E: 현재 버전 대상, 주어진 tree(커밋된 코드), Contract 의 test 명령."""
+    ref = store.cref(c)
+    for r in reversed(records):
+        if (r["type"] == "E" and r["result"] == "PASS" and r.get("validated_against") == ref
+                and r.get("tree") == tree
+                and (not c.get("test") or " ".join(r.get("cmd", [])) == c["test"])):
+            return r
+    return None
+
+
 def check(spec: str | None = None, ci: bool = False) -> dict:
-    commits = commits_for(spec)
     violations: list[dict] = []
 
     def bad(rule, target, msg):
         violations.append({"rule": rule, "target": target, "message": msg})
 
+    try:
+        commits = commits_for(spec)
+    except Exception as e:   # 범위를 못 구하면 '0개 통과' 가 아니라 막는다 (fail closed)
+        bad("G0", spec or "(기본 범위)", f"검사 범위를 계산할 수 없음: {str(e)[:200]}")
+        return {"commits": 0, "rules": ["G0"], "violations": violations, "ok": False}
+
     records = [] if ci else store.read_all()
     cs = store.contracts(records) if not ci else {}
 
-    # G1
+    # G1 (병합 커밋은 사람이 만든 변경이 아니므로 건너뛴다 — 병합된 쪽 커밋들이 각각 검사된다)
     for c in commits:
+        if len(gitutil.git("rev-list", "--parents", "-n", "1", c).split()) > 2:
+            continue
         refs = gitutil.trailer_values(c, "Ledger-Contract")
         if not refs:
             bad("G1", c[:7], "Ledger-Contract trailer 없음 (commit-msg hook 을 건너뛴 커밋?)")
@@ -75,8 +93,11 @@ def check(spec: str | None = None, ci: bool = False) -> dict:
             if c["status"] != "closed":
                 continue
             ref = store.cref(c)
-            if not any(r["type"] == "E" and r["result"] == "PASS" and r.get("validated_against") == ref for r in records):
-                bad("G2", ref, "닫혔지만 현재 버전에 대한 PASS E 가 없음")
+            close = next((r for r in reversed(records)
+                          if r["type"] == "C" and r["id"] == c["id"] and r.get("action") == "close"), {})
+            e = next((r for r in records if r["type"] == "E" and r["id"] == close.get("evidence")), None)
+            if not e or e["result"] != "PASS" or e.get("validated_against") != ref or e.get("tree") != close.get("tree"):
+                bad("G2", ref, "닫혔지만 닫을 때의 코드(tree)에 대한 현재 버전 PASS E 가 없음")
         # G3
         for f in store.findings(records).values():
             if f["status"] == "open":
@@ -115,6 +136,14 @@ def format_result(res: dict) -> str:
     return "\n".join(lines)
 
 
+def _has_commit(sha: str) -> bool:
+    try:
+        gitutil.git("cat-file", "-e", f"{sha}^{{commit}}")
+        return True
+    except RuntimeError:
+        return False
+
+
 def pre_push_hook(stdin_text: str) -> int:
     """git pre-push: stdin 의 각 줄 '<local ref> <local sha> <remote ref> <remote sha>'."""
     status = 0
@@ -123,7 +152,11 @@ def pre_push_hook(stdin_text: str) -> int:
         if len(parts) != 4 or parts[1] == ZERO:
             continue
         local, remote = parts[1], parts[3]
-        spec = f"{remote}..{local}" if remote != ZERO else f"{base_commit() or ''}..{local}"
+        known = remote != ZERO and _has_commit(remote)
+        if remote != ZERO and not known:
+            # 원격 sha 가 로컬에 없으면(fetch 전) 범위를 모른다 → 기준 커밋부터 전부 검사
+            print(f"ledger: 원격 커밋 {remote[:7]} 이 로컬에 없어 기준 커밋부터 검사합니다")
+        spec = f"{remote}..{local}" if known else f"{base_commit() or ''}..{local}"
         res = check(spec)
         print(format_result(res))
         if not res["ok"]:

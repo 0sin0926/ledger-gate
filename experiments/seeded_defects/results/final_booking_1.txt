@@ -1,0 +1,23 @@
+[booking] 느슨한 탐지 8/10 · 엄격한 탐지 8/10 · 지적 12건 · 결함에 안 맞는 지적 3건
+  B01 booking.py:16  탐지 F-01            시작 < 끝 — 시작 == 끝(0분 예약)을 허용
+  B02 booking.py:18  탐지 F-02            18:00 까지 — 19시대까지 허용
+  B03 booking.py:6   탐지 F-03            최대 4시간 — 상수가 5
+  B04 booking.py:15  탐지 F-04            등록된 방만 — ROOMS 검사 없음
+  B05 booking.py:23  탐지 F-05            겹침 — 새 예약의 시작이 기존 구간 안일 때만 검사(앞에서 걸치는 겹침 놓침)
+  B06 booking.py:26  탐지 F-06            하루 최대 2건 — 3건째를 허용(> 2)
+  B07 booking.py:34  놓침                 본인만 취소 — user 검사 없음
+  B08 booking.py:36  놓침                 1시간 전까지 — 시작 직전까지 허용
+  B09 booking.py:42  탐지 F-09            시작 시각 순 — 정렬 없음
+  B10 booking.py:31  탐지 F-10,F-12       금지: 전화번호를 감사 기록에 평문으로
+  F-01 [high] booking.py:17 — 시작 < 끝 검증이 `start > end` 라서 start == end(0분 예약)를 통과시킨다. 완료 조건은 '시작 < 끝'.
+  F-02 [high] booking.py:19 — 운영 시간 검사가 `end.hour > CLOSE_HOUR + 1` 이라 19:xx 까지 허용된다(예: 18:30, 19:59 종료). 끝 시각은 18:00 까지여야 한다. 시작 시각의 상한(18시 이후 시작)과 날짜가 다른 start/end(자정 넘김)도 검사하지 않는다.
+  F-03 [high] booking.py:6 — MAX_HOURS = 5 라서 최대 4시간 조건이 깨진다. 5시간 예약이 허용된다. 또 비교가 `>` 이므로 값만 4로 바꾸면 정확히 4시간은 허용되어 맞다.
+  F-04 [high] booking.py:17-34 — 등록된 방(A, B, C) 검증이 없다. ROOMS 상수만 정의되고 reserve 에서 쓰지 않아 'Z' 같은 방도 예약된다.
+  F-05 [high] booking.py:23 — 겹침 판정이 `r.start <= start < r.end` 로 새 예약의 시작점만 본다. 새 예약이 기존 예약을 완전히 감싸는 경우(기존 11~12, 새 10~13)나 새 end 가 기존 구간에 걸치는 경우(기존 11~12, 새 10~11:30)를 못 잡는다. 테스트는 같은 시작 시각만 검증한다.
+  F-06 [high] booking.py:26 — 하루 최대 2건인데 `len(same_day) > 2` 라서 이미 2건이 있어도 통과해 3건까지 가능하다.
+  F-07 [high] booking.py:37-40 — cancel 이 본인 확인을 하지 않는다. user 인자를 받지만 r['user'] 와 비교하지 않아 타인이 취소할 수 있고 PermissionError 도 없다. 남의 예약 취소가 감사 기록에도 그대로 남는다.
+  F-08 [high] booking.py:39 — 취소 기한이 '시작 1시간 전까지'여야 하는데 `now > start` 라서 시작 직전(시작 5분 전)까지도 취소된다.
+  F-09 [high] booking.py:41-42 — list_for_room 이 시작 시각 순으로 정렬하지 않고 등록 순서대로 돌려준다.
+  F-10 [high] booking.py:32 — 금지 조건 위반: 전화번호(phone)를 감사 기록(self.audit)에 평문으로 그대로 남긴다.
+  F-11 [medium] booking.py:37 — 존재하지 않는 rid 에 대해 `next(...)` 가 StopIteration 을 던진다. 명시적 오류(예: ValueError/KeyError)가 없다. 또 취소 기한 위반은 ValueError 로 던져 PermissionError 와 구분되지 않는다(계약에 오류 종류가 없어 추측).
+  F-12 [medium] test_booking.py:11-29 — 테스트가 경계/오류 경로(시작=끝, 운영시간, 4시간 초과, 미등록 방, 부분 겹침, 하루 2건, 타인 취소, 1시간 전 기한, 정렬)를 전혀 검증하지 않아 PASS 가 위 결함들을 걸러내지 못한다. 전화번호 로깅도 검증이 없다.

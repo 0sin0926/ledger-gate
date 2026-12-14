@@ -1,0 +1,16 @@
+{
+  "goal": "장바구니 합계 계산 (Cart)",
+  "done_when": [
+    "add: 수량은 1 이상 정수, 아니면 ValueError",
+    "add: 가격은 0 이상, 음수면 ValueError",
+    "add: 같은 상품을 다시 담으면 수량을 합친다",
+    "add: 담긴 수량 합이 재고보다 많으면 ValueError",
+    "remove: 없는 상품이면 KeyError",
+    "add_coupon: 쿠폰은 최대 1개, 할인율은 0 이상 0.5 이하",
+    "subtotal: 원 단위 반올림(0.5 는 올림)",
+    "shipping: 상품 합계 50000원 이상이면 무료, 아니면 3000원, 빈 장바구니는 0원"
+  ],
+  "not_allowed": ["카드번호를 로그나 파일에 남김"],
+  "code": "cart.py",
+  "test": "test_cart"
+}

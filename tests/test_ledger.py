@@ -13,6 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 LEDGER = str(ROOT / "bin" / "ledger")
+AGENT_ENV = ("CLAUDECODE", "AI_AGENT", "CODEX_SANDBOX", "GEMINI_CLI")
 
 
 class Repo:
@@ -28,9 +29,13 @@ class Repo:
         self.git("add", ".")
         self.git("commit", "-q", "-m", "init")
 
-    def run(self, *args, stdin=None, env=None, check=True):
+    def run(self, *args, stdin=None, env=None, check=True, agent=False):
+        # 기본은 사람이 터미널에서 실행한 것으로 본다. agent=True 면 에이전트 도구 실행 환경을 흉내낸다.
+        base = {k: v for k, v in os.environ.items() if k not in AGENT_ENV}
+        if agent:
+            base["CLAUDECODE"] = "1"
         r = subprocess.run(list(args), cwd=self.dir, input=stdin, capture_output=True, text=True,
-                           env={**os.environ, **(env or {})})
+                           env={**base, **(env or {})})
         if check and r.returncode != 0:
             raise AssertionError(f"{args} 실패 ({r.returncode}): {r.stdout}\n{r.stderr}")
         return r
@@ -56,6 +61,8 @@ class Repo:
 
 
 class Base(unittest.TestCase):
+    maxDiff = None
+
     def setUp(self):
         self.r = Repo()
         self.r.ledger("install-hooks")
@@ -125,6 +132,17 @@ class InspectTest(Base):
         self.r.commit(text="x = 3\n", msg="fix")
         trailers = self.r.git("log", "-1", "--format=%(trailers:key=Ledger-Decision,valueonly)").stdout
         self.assertIn(ds[0]["id"], trailers)
+
+    def test_finding_decision_attaches_to_fix_under_new_contract(self):
+        self.open_contract()
+        self.r.commit()
+        self.r.ledger("inspect", "--adapter", "fake", env=self.fake([{"severity": "low", "location": "src/a.py:1",
+                                                                       "issue": "i", "suggestion": "s"}]))
+        self.r.ledger("finding", "decide", "F-01", "accept", "--why", "w")
+        self.r.ledger("contract", "open", "--goal", "지적 반영", "--scope", "src/")
+        self.r.commit(text="x = 4\n", msg="fix")
+        trailers = self.r.git("log", "-1", "--format=%(trailers:key=Ledger-Decision,valueonly)").stdout
+        self.assertIn("D-01", trailers)
 
     def test_round_limit(self):
         self.open_contract()
@@ -204,6 +222,144 @@ class ReportTest(Base):
         self.assertIn("inspect_cost_usd", st)
         cov = json.loads(self.r.ledger("coverage", "--json").stdout)
         self.assertEqual((cov["commits"], cov["fully_linked"]), (1, 1))
+
+
+class SelfInstallTest(unittest.TestCase):
+    """도구 저장소 자신에 설치(dogfooding)할 때는 개인 경로 없이 상대 명령을 쓴다."""
+
+    def test_relative_commands_and_prepush_chain(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as t:
+            repo = Path(t) / "lg"
+            shutil.copytree(ROOT / "ledger", repo / "ledger", ignore=shutil.ignore_patterns("__pycache__"))
+            shutil.copytree(ROOT / "bin", repo / "bin")
+            env = {k: v for k, v in os.environ.items() if k not in AGENT_ENV}
+            run = lambda *a, **kw: subprocess.run(a, cwd=repo, capture_output=True, text=True, env=env, **kw)
+            run("git", "init", "-q", "-b", "main")
+            run("git", "config", "user.email", "t@example.invalid")
+            run("git", "config", "user.name", "t")
+            run("git", "add", ".")
+            run("git", "commit", "-q", "-m", "init")
+            seen = Path(t) / "seen.txt"
+            hook = repo / ".git" / "hooks" / "pre-push"
+            hook.write_text(f"#!/bin/sh\ncat > '{seen}'\n")
+            hook.chmod(0o755)
+            self.assertEqual(run("bin/ledger", "install-hooks").returncode, 0)
+            settings = (repo / ".claude" / "settings.json").read_text()
+            self.assertIn("$CLAUDE_PROJECT_DIR", settings)
+            self.assertNotIn(str(Path.home()), settings)
+            self.assertNotIn(str(Path.home()), hook.read_text())
+            head = run("git", "rev-parse", "HEAD").stdout.strip()
+            line = f"refs/heads/main {head} refs/heads/main {head}\n"
+            r = run(str(hook), input=line)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(seen.read_text(), line)          # 기존 hook 도 같은 stdin 을 받았다
+
+
+class AttributionTest(Base):
+    def test_agent_decisions_are_marked(self):
+        self.open_contract()
+        self.r.ledger("decision", "add", "--what", "a", "--why", "b", agent=True)
+        self.r.ledger("decision", "add", "--what", "c", "--why", "d")
+        ds = [x for x in self.r.records() if x["type"] == "D"]
+        self.assertEqual([d["decided_by"] for d in ds], ["agent", "human"])
+
+    def test_agent_cannot_decide_findings_without_delegation(self):
+        self.open_contract()
+        self.r.commit()
+        p = Path(self.r.tmp.name) / "f.json"
+        p.write_text(json.dumps({"verdict": "FAIL", "findings": [{"severity": "low", "location": "src/a.py:1",
+                                                                  "issue": "i", "suggestion": "s"}]}))
+        self.r.ledger("inspect", "--adapter", "fake", env={"LEDGER_FAKE_INSPECTOR_FILE": str(p)})
+        r = self.r.ledger("finding", "decide", "F-01", "accept", "--why", "w", agent=True, check=False)
+        self.assertEqual(r.returncode, 1)
+        self.r.ledger("finding", "decide", "F-01", "accept", "--why", "w", "--delegated", "사람이 맡김", agent=True)
+        d = [x for x in self.r.records() if x["type"] == "D"][-1]
+        self.assertEqual((d["decided_by"], d["delegated"]), ("agent", "사람이 맡김"))
+
+    def test_attribution_fix_is_appended_not_rewritten(self):
+        self.open_contract()
+        self.r.ledger("decision", "add", "--what", "a", "--why", "b")
+        r = self.r.ledger("decision", "attribute", "D-01", "--by", "human", agent=True, check=False)
+        self.assertEqual(r.returncode, 1)                     # 에이전트는 human 으로 올릴 수 없다
+        self.r.ledger("decision", "attribute", "D-01", "--by", "agent", "--note", "n")
+        raw = [x for x in self.r.records() if x["type"] == "D"][0]
+        self.assertEqual(raw["decided_by"], "human")          # 원래 줄은 그대로
+        self.r.commit()
+        t = json.loads(self.r.ledger("trace", "HEAD", "--json").stdout)
+        d = t["decisions"][0]
+        self.assertEqual((d["decided_by"], d["decided_by_recorded"]), ("agent", "human"))
+
+
+class RoundOneFixesTest(Base):
+    def fake_env(self, text):
+        p = Path(self.r.tmp.name) / "fake.txt"
+        p.write_text(text)
+        return {"LEDGER_FAKE_INSPECTOR_FILE": str(p), "LEDGER_FAKE_PROMPT_OUT": str(Path(self.r.tmp.name) / "prompt.txt")}
+
+    def test_adapter_and_parse_failures_are_recorded(self):
+        self.open_contract()
+        self.r.commit()
+        env = self.fake_env("{}")
+        r = self.r.ledger("inspect", "--adapter", "fake", env={**env, "LEDGER_FAKE_INSPECTOR_ERROR": "OAuth 만료"}, check=False)
+        self.assertEqual(r.returncode, 1)
+        r = self.r.ledger("inspect", "--adapter", "fake", env=self.fake_env("인증 실패"), check=False)
+        self.assertEqual(r.returncode, 1)
+        fails = [x for x in self.r.records() if x.get("kind") == "inspect_failed"]
+        self.assertEqual([f["stage"] for f in fails], ["adapter", "parse"])
+        self.assertIn("OAuth 만료", fails[0]["error"])
+        self.assertEqual(fails[1]["raw"], "인증 실패")
+        self.assertEqual(self.r.git("worktree", "list").stdout.count("\n"), 1)   # 실패해도 사본은 지운다
+        # 실패는 라운드로 세지 않는다
+        self.r.ledger("inspect", "--adapter", "fake", env=self.fake_env('{"verdict":"PASS","findings":[]}'))
+        self.assertEqual([x["round"] for x in self.r.records() if x.get("kind") == "inspect"], [1])
+
+    def test_prompt_has_not_allowed_and_scope(self):
+        self.r.ledger("contract", "open", "--goal", "g", "--done-when", "d", "--not-allowed", "비밀번호를 로그에 남김",
+                      "--scope", "src/")
+        self.r.commit()
+        env = self.fake_env('{"verdict":"PASS","findings":[]}')
+        self.r.ledger("inspect", "--adapter", "fake", env=env)
+        prompt = Path(env["LEDGER_FAKE_PROMPT_OUT"]).read_text()
+        self.assertIn("금지 조건: 비밀번호를 로그에 남김", prompt)
+        self.assertIn("scope): src/", prompt)
+
+    def test_close_needs_contract_test_on_committed_code(self):
+        self.r.ledger("contract", "open", "--goal", "g", "--done-when", "d", "--test", "true")
+        self.r.commit()
+        self.r.ledger("run-test", "--", "echo", "ok")          # 다른 명령의 PASS
+        self.assertEqual(self.r.ledger("contract", "close", "C-01", check=False).returncode, 1)
+        self.r.ledger("run-test", "--", "true")
+        self.r.commit(text="x = 3\n", msg="그 뒤 코드 변경")    # E 이후 코드가 바뀜
+        self.assertEqual(self.r.ledger("contract", "close", "C-01", check=False).returncode, 1)
+        self.r.ledger("run-test", "--", "true")
+        self.r.ledger("contract", "close", "C-01")
+        self.assertNotIn("✗ G2", self.r.ledger("gate", check=False).stdout)
+
+    def test_gate_fails_closed_on_bad_range(self):
+        r = self.r.ledger("gate", "deadbeef..HEAD", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("G0", r.stdout)
+
+    def test_ci_skips_merge_commits(self):
+        self.open_contract()
+        self.r.git("checkout", "-q", "-b", "feature")
+        self.r.commit()
+        self.r.git("checkout", "-q", "main")
+        self.r.commit(path="src/b.py", text="y = 1\n", msg="main 쪽")
+        self.r.git("-c", "core.hooksPath=/dev/null", "merge", "-q", "--no-ff", "-m", "Merge branch feature", "feature")
+        r = self.r.ledger("gate", "--ci", check=False)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_unknown_contract_trailer_not_counted(self):
+        self.open_contract()
+        self.r.ledger("decision", "add", "--what", "w", "--why", "y")
+        self.r.commit(msg="위조\n\nLedger-Contract: C-99@v1", extra=("--no-verify",))
+        self.r.ledger("run-test", "--", "true")
+        t = json.loads(self.r.ledger("trace", "HEAD", "--json").stdout)
+        self.assertTrue(any("ledger 에 없는" in w for w in t["warnings"]))
+        cov = json.loads(self.r.ledger("coverage", "--json").stdout)
+        self.assertEqual((cov["with_C"], cov["fully_linked"]), (0, 0))
 
 
 if __name__ == "__main__":

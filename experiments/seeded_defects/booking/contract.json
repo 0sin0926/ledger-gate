@@ -1,0 +1,17 @@
+{
+  "goal": "회의실 예약 (Booking)",
+  "done_when": [
+    "reserve: 시작 < 끝 이어야 하고, 아니면 ValueError",
+    "reserve: 예약은 09:00~18:00 안에서만 (끝 시각은 18:00 까지)",
+    "reserve: 한 번에 최대 4시간",
+    "reserve: 등록된 방(A, B, C)만 예약할 수 있고, 아니면 ValueError",
+    "reserve: 같은 방에 시간이 조금이라도 겹치는 예약이 있으면 ValueError",
+    "reserve: 한 사람은 같은 날 최대 2건",
+    "cancel: 예약한 본인만 취소할 수 있고, 아니면 PermissionError",
+    "cancel: 시작 1시간 전까지만 취소할 수 있다",
+    "list_for_room: 시작 시각 순으로 돌려준다"
+  ],
+  "not_allowed": ["전화번호를 로그·감사 기록에 평문으로 남김"],
+  "code": "booking.py",
+  "test": "test_booking"
+}

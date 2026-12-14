@@ -3,7 +3,7 @@
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-python3 -m unittest discover -s tests -q || [ $? -eq 5 ]   # 5 = 테스트 없음
+python3 -m unittest discover -s tests -q   # 테스트가 하나도 없으면(종료 코드 5) 실패
 OUT="$(mktemp -d)/m1"
 sh tests/m1_scenario.sh "$OUT" > /dev/null
 python3 tests/check_m1.py "$OUT"

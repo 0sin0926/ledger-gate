@@ -23,6 +23,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0   # trailer 를 읽으려면 전체 이력이 필요
+          # PR 에서는 GitHub 이 만든 합성 merge 커밋이 아니라 PR 의 실제 마지막 커밋을 검사한다
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

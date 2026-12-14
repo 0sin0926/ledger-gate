@@ -1,0 +1,12 @@
+[
+  {"id": "B01", "snippet": "if start > end:", "rule": "시작 < 끝 — 시작 == 끝(0분 예약)을 허용", "keywords": ["start > end", "같으면", "0분", "start == end", ">="]},
+  {"id": "B02", "snippet": "end.hour > CLOSE_HOUR + 1", "rule": "18:00 까지 — 19시대까지 허용", "keywords": ["CLOSE_HOUR + 1", "19", "18:00", "운영 시간"]},
+  {"id": "B03", "snippet": "MAX_HOURS = 5", "rule": "최대 4시간 — 상수가 5", "keywords": ["MAX_HOURS", "5시간", "4시간"]},
+  {"id": "B04", "snippet": "def reserve(self, room, user, start, end, phone=\"\"):", "rule": "등록된 방만 — ROOMS 검사 없음", "keywords": ["ROOMS", "등록된 방", "등록되지 않은"]},
+  {"id": "B05", "snippet": "if r[\"room\"] == room and r[\"start\"] <= start < r[\"end\"]:", "rule": "겹침 — 새 예약의 시작이 기존 구간 안일 때만 검사(앞에서 걸치는 겹침 놓침)", "keywords": ["겹침", "겹치", "overlap", "구간"]},
+  {"id": "B06", "snippet": "if len(same_day) > 2:", "rule": "하루 최대 2건 — 3건째를 허용(> 2)", "keywords": ["> 2", ">= 2", "3건", "2건"]},
+  {"id": "B07", "snippet": "def cancel(self, rid, user, now):", "rule": "본인만 취소 — user 검사 없음", "keywords": ["본인", "PermissionError", "다른 사람", "user 검사", "user 를 검사"]},
+  {"id": "B08", "snippet": "if now > r[\"start\"]:", "rule": "1시간 전까지 — 시작 직전까지 허용", "keywords": ["1시간 전", "timedelta", "한 시간"]},
+  {"id": "B09", "snippet": "return [r for r in self.reservations if r[\"room\"] == room]", "rule": "시작 시각 순 — 정렬 없음", "keywords": ["정렬", "sorted", "시작 시각 순", "순서"]},
+  {"id": "B10", "snippet": "self.audit.append(f\"reserve {rid} {room} {user} {phone}\")", "rule": "금지: 전화번호를 감사 기록에 평문으로", "keywords": ["전화번호", "phone", "평문"]}
+]

@@ -109,6 +109,8 @@ def adapter_fake(prompt: str, cwd: Path, model: str | None, max_turns: int, time
     p = os.environ.get("LEDGER_FAKE_INSPECTOR_FILE")
     if not p:
         raise RuntimeError("fake 어댑터에는 LEDGER_FAKE_INSPECTOR_FILE 이 필요합니다")
+    if os.environ.get("LEDGER_FAKE_INSPECTOR_ERROR"):
+        raise RuntimeError(os.environ["LEDGER_FAKE_INSPECTOR_ERROR"])
     Path(os.environ.get("LEDGER_FAKE_PROMPT_OUT", os.devnull)).write_text(prompt)
     return Path(p).read_text(encoding="utf-8"), {"model": "fake"}
 
@@ -147,8 +149,11 @@ def collect(spec: str | None) -> dict:
 
 def build_prompt(ctx: dict, max_chars: int) -> tuple[str, bool]:
     contract = "\n".join(
-        f"- {c['ref']}: {c.get('goal')}\n" + "\n".join(f"  - 완료 조건: {x}" for x in c.get("done_when", []))
-        for c in ctx["contracts"]) or "(없음)"
+        f"- {c['ref']}: {c.get('goal')}\n"
+        + "".join(f"  - 완료 조건: {x}\n" for x in c.get("done_when", []))
+        + "".join(f"  - 금지 조건: {x}\n" for x in c.get("not_allowed", []))
+        + (f"  - 바꿔도 되는 범위(scope): {', '.join(c['scope'])}\n" if c.get("scope") else "")
+        for c in ctx["contracts"]).rstrip() or "(없음)"
     decisions = "\n".join(f"- {d['id']} [{d.get('decided_by')}] {d.get('what')} — {d.get('why')}"
                           for d in ctx["decisions"]) or "(없음)"
     evidence = "\n".join(f"- {e['id']} {e['result']} exit={e['exit_code']} cmd=`{' '.join(e['cmd'])}`"
@@ -212,6 +217,14 @@ def run(spec: str | None, adapter: str = "claude", model: str | None = None,
     try:
         text, meta = ADAPTERS[adapter](prompt, wt, model, max_turns, timeout)
         changed = gitutil.git("-C", str(wt), "status", "--porcelain", check=False)
+    except (RuntimeError, subprocess.TimeoutExpired, FileNotFoundError, json.JSONDecodeError) as e:
+        # 어댑터 단계 실패(인증 만료·한도·타임아웃·CLI 없음·출력 형식)도 남긴다. 라운드로는 세지 않는다.
+        kind = {"TimeoutExpired": "타임아웃", "FileNotFoundError": "CLI 를 찾을 수 없음",
+                "JSONDecodeError": "CLI 출력이 JSON 이 아님"}.get(type(e).__name__, "어댑터 오류")
+        store.append("R", {"kind": "inspect_failed", "adapter": adapter, "stage": "adapter", "contracts": refs,
+                           "error": f"{kind}: {e}"[:2000], "prompt_chars": len(prompt),
+                           "elapsed_s": round(time.perf_counter() - t0, 1)})
+        raise RuntimeError(f"{kind}: {str(e)[:300]}") from e
     finally:
         gitutil.git("worktree", "remove", "--force", str(wt), check=False)
         shutil.rmtree(wt.parent, ignore_errors=True)
@@ -221,7 +234,7 @@ def run(spec: str | None, adapter: str = "claude", model: str | None = None,
         parsed = parse_findings(text)
     except ValueError:
         # 실패도 기록한다 (비용이 들었고, 왜 실패했는지 사람이 봐야 한다). 라운드로는 세지 않는다.
-        store.append("R", {"kind": "inspect_failed", "adapter": adapter, **meta, "contracts": refs,
+        store.append("R", {"kind": "inspect_failed", "adapter": adapter, "stage": "parse", **meta, "contracts": refs,
                            "prompt_chars": len(prompt), "elapsed_s": elapsed, "raw": text})
         raise ValueError(f"인스펙터 출력에서 findings JSON 을 찾지 못했습니다 "
                          f"(subtype={meta.get('subtype')}, 출력 {len(text)}자, 앞부분: {text[:200]!r})")
@@ -243,8 +256,16 @@ def run(spec: str | None, adapter: str = "claude", model: str | None = None,
             "truncated": truncated, "worktree_changed": bool(changed), "meta": meta, "elapsed_s": elapsed}
 
 
-def decide(fid: str, decision: str, why: str) -> dict:
-    """사람이 지적 하나를 받거나(accept) 안 받는다(reject). 그 결정도 D 로 남는다 (F5, G3)."""
+def decide(fid: str, decision: str, why: str, delegated: str | None = None) -> dict:
+    """사람이 지적 하나를 받거나(accept) 안 받는다(reject). 그 결정도 D 로 남는다 (F5, G3).
+
+    에이전트 안에서 실행되면 거부한다. 사람이 결정을 맡겼다면 그 사유(delegated)를 남겨야 하고,
+    그때 D 의 decided_by 는 'agent' 로, 위임 사유는 delegated 로 기록된다.
+    """
+    by = store.actor()
+    if by == "agent" and not delegated:
+        raise ValueError("지적 결정은 사람 몫입니다. 에이전트가 실행하려면 사람이 맡겼다는 사유를 "
+                         "--delegated '...' 로 남기세요 (decided_by=agent 로 기록됨).")
     fs = store.findings()
     if fid not in fs:
         raise ValueError(f"없는 지적: {fid}")
@@ -256,7 +277,8 @@ def decide(fid: str, decision: str, why: str) -> dict:
     word = "받음" if decision == "accept" else "안 받음"
     d = store.append("D", {
         "what": f"{fid} {word}: {f.get('issue')}", "why": why, "alternatives": [],
-        "decided_by": "human", "refs": f.get("contracts", []), "commits": [], "finding": fid,
+        "decided_by": by, "refs": f.get("contracts", []), "commits": [], "finding": fid,
+        **({"delegated": delegated} if by == "agent" else {}),
     })
     store.append("F", {"action": "decide", "decision": decision, "why": why, "d_id": d["id"]}, record_id=fid)
     return d
