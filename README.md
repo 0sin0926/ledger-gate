@@ -54,7 +54,7 @@ Claude Code 같은 에이전트와 작업하면 **코드와 커밋은 남지만 
 
 ### 요구 사항
 
-- **Python 3.10 이상** (표준 라이브러리만 사용, 설치할 의존성 없음)
+- **Python 3.10 이상** (표준 라이브러리만 사용, 설치할 의존성 없음). `python3 --version` 으로 확인한다. macOS 기본 `/usr/bin/python3` 는 3.9 일 수 있으니 Homebrew·pyenv·conda 의 Python 을 PATH 앞에 둔다
 - **git 2.30 이상**
 - macOS 또는 Linux (`fcntl` 파일 잠금 사용, Windows 는 WSL)
 - 선택: [Claude Code](https://docs.claude.com/en/docs/claude-code) — hook(F1·brief)과 `claude` 인스펙터 어댑터에 필요. 다른 인스펙터는 `gemini` / `codex` CLI 어댑터가 있다.
