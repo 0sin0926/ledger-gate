@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 .ledger/
 .DS_Store
+build/
+*.egg-info/
+ledger-report.html

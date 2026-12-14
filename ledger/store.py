@@ -100,6 +100,22 @@ def install_info() -> dict:
     return json.loads(p.read_text()) if p.exists() else {}
 
 
+def findings(records: list[dict] | None = None) -> dict[str, dict]:
+    """F-id -> 최신 상태 {..., status: open|accepted|rejected, decision_why}"""
+    records = read_all() if records is None else records
+    state: dict[str, dict] = {}
+    for r in records:
+        if r["type"] != "F":
+            continue
+        if r.get("action", "open") == "open":
+            state[r["id"]] = {**r, "status": "open"}
+        elif r.get("action") == "decide" and r["id"] in state:
+            state[r["id"]]["status"] = "accepted" if r["decision"] == "accept" else "rejected"
+            state[r["id"]]["decision_why"] = r.get("why")
+            state[r["id"]]["decision_d"] = r.get("d_id")
+    return state
+
+
 def active_file() -> Path:
     return ledger_dir() / "active"
 
