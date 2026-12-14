@@ -1,0 +1,30 @@
+name: ledger-gate
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 단위·기능 테스트 + 첫 마일스톤 판정
+        run: sh tests/run_all.sh
+
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # trailer 를 읽으려면 전체 이력이 필요
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Gate G1 — 기준 커밋 이후 모든 커밋에 Ledger-Contract trailer (--no-verify 우회 탐지)
+        run: bin/ledger gate --ci

@@ -1,0 +1,133 @@
+"""Gate (F4, W4) — 연결이 끊긴 변경은 push·CI 단계에서 막는다.
+
+  G1  모든 커밋은 Contract 를 1개 이상 참조한다 (Ledger-Contract trailer, ledger 에 실재)
+  G2  닫힌 Contract 는 닫을 때의 버전에 대한 PASS E 가 있어야 한다
+  G3  인스펙터 지적은 모두 사람이 받음/안 받음을 결정해야 한다
+  G4  커밋이 Contract 의 scope 밖 파일을 바꾸면, 그 커밋에 연결된 D 가 그 파일을 언급해야 한다
+
+로컬(pre-push)은 ledger.jsonl 이 있으므로 G1~G4 를 모두 본다.
+CI(GitHub Actions)에는 ledger.jsonl 이 없다(.ledger/ 는 git 에 올리지 않음). 그래서 CI 는
+커밋 메시지만으로 판정할 수 있는 G1(trailer 존재·형식)만 본다 — `git commit --no-verify`
+로 commit-msg hook 을 건너뛴 커밋은 trailer 가 없으므로 여기서 걸린다.
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from . import gitutil, store
+
+CREF_RE = re.compile(r"^(C-\d{2,})@v(\d+)$")
+ZERO = "0" * 40
+CONFIG = ".ledger-gate.json"
+
+
+def repo_config() -> dict:
+    p = gitutil.toplevel() / CONFIG
+    return json.loads(p.read_text()) if p.exists() else {}
+
+
+def base_commit() -> str | None:
+    return store.install_info().get("base_commit") or repo_config().get("base_commit")
+
+
+def commits_for(spec: str | None) -> list[str]:
+    if spec and ".." in spec:
+        a, b = spec.split("..", 1)
+        return gitutil.commits_between(a or None, b or "HEAD")
+    return gitutil.commits_between(base_commit(), spec or gitutil.head())
+
+
+def _in_scope(path: str, scope: list[str]) -> bool:
+    if not scope:
+        return True
+    return any(path == s.rstrip("/") or path.startswith(s.rstrip("/") + "/") or s in ("", ".", "./")
+               for s in scope)
+
+
+def check(spec: str | None = None, ci: bool = False) -> dict:
+    commits = commits_for(spec)
+    violations: list[dict] = []
+
+    def bad(rule, target, msg):
+        violations.append({"rule": rule, "target": target, "message": msg})
+
+    records = [] if ci else store.read_all()
+    cs = store.contracts(records) if not ci else {}
+
+    # G1
+    for c in commits:
+        refs = gitutil.trailer_values(c, "Ledger-Contract")
+        if not refs:
+            bad("G1", c[:7], "Ledger-Contract trailer 없음 (commit-msg hook 을 건너뛴 커밋?)")
+            continue
+        for ref in refs:
+            m = CREF_RE.match(ref)
+            if not m:
+                bad("G1", c[:7], f"trailer 형식 오류: {ref}")
+            elif not ci and (m.group(1) not in cs or int(m.group(2)) > cs[m.group(1)]["version"]):
+                bad("G1", c[:7], f"ledger 에 없는 Contract: {ref}")
+
+    if not ci:
+        # G2
+        for c in cs.values():
+            if c["status"] != "closed":
+                continue
+            ref = store.cref(c)
+            if not any(r["type"] == "E" and r["result"] == "PASS" and r.get("validated_against") == ref for r in records):
+                bad("G2", ref, "닫혔지만 현재 버전에 대한 PASS E 가 없음")
+        # G3
+        for f in store.findings(records).values():
+            if f["status"] == "open":
+                bad("G3", f["id"], f"사람 결정이 없는 지적 [{f.get('severity')}] {str(f.get('issue'))[:60]}")
+        # G4
+        from .cli import build_trace
+        for c in commits:
+            t = build_trace(c)
+            scope = []
+            for ref in t["contracts"]:
+                cid = ref["ref"].split("@")[0]
+                scope += _contract_scope_at(records, cid, int(ref["ref"].split("@v")[1]))
+            text = " ".join(f"{d.get('what', '')} {d.get('why', '')} {' '.join(d.get('files', []))}" for d in t["decisions"])
+            for path in t["files"]:
+                if not _in_scope(path, scope) and path not in text:
+                    bad("G4", c[:7], f"scope 밖 파일 {path} 를 바꿨는데 이유(D)가 없음 (scope: {', '.join(scope)})")
+
+    rules = ["G1"] if ci else ["G1", "G2", "G3", "G4"]
+    return {"commits": len(commits), "rules": rules, "violations": violations, "ok": not violations}
+
+
+def _contract_scope_at(records: list[dict], cid: str, version: int) -> list[str]:
+    scope: list[str] = []
+    for r in records:
+        if r["type"] == "C" and r["id"] == cid and r.get("action") in ("open", "revise") and r["version"] <= version:
+            if "scope" in r:
+                scope = r["scope"] or []
+    return scope
+
+
+def format_result(res: dict) -> str:
+    lines = [f"Ledger Gate {'/'.join(res['rules'])} — 커밋 {res['commits']}개 검사: "
+             + ("통과" if res["ok"] else f"위반 {len(res['violations'])}건")]
+    for v in res["violations"]:
+        lines.append(f"  ✗ {v['rule']} {v['target']}: {v['message']}")
+    return "\n".join(lines)
+
+
+def pre_push_hook(stdin_text: str) -> int:
+    """git pre-push: stdin 의 각 줄 '<local ref> <local sha> <remote ref> <remote sha>'."""
+    status = 0
+    for line in stdin_text.splitlines():
+        parts = line.split()
+        if len(parts) != 4 or parts[1] == ZERO:
+            continue
+        local, remote = parts[1], parts[3]
+        spec = f"{remote}..{local}" if remote != ZERO else f"{base_commit() or ''}..{local}"
+        res = check(spec)
+        print(format_result(res))
+        if not res["ok"]:
+            status = 1
+    if status:
+        print("ledger: push 를 막았습니다. 위반을 고치거나 사람이 Contract/결정을 남기세요.")
+    return status
