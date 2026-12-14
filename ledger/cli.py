@@ -431,6 +431,8 @@ def main(argv=None) -> int:
         return 0
     if a.cmd == "hook":
         if a.which in ("session-start", "prompt", "stop"):
+            if os.environ.get("LEDGER_HOOKS_OFF"):   # 인스펙터 세션 등: 아무것도 기록·반송하지 않음
+                return 0
             fn = {"session-start": brief.session_start_hook, "prompt": hooks.prompt_hook,
                   "stop": hooks.stop_hook}[a.which]
             out, code = fn(sys.stdin.read())

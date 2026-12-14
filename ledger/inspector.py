@@ -57,7 +57,10 @@ PROMPT = """당신은 독립 인스펙터다. 아래 Contract(정한 것)와 변
 # ---------------------------------------------------------------- adapters
 
 def _run(cmd: list[str], cwd: Path, timeout: int) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    # 검사 대상 사본에도 .claude/settings.json 이 있으면 인스펙터 세션 안에서 Ledger hook 이 돈다
+    # (Stop hook 이 ledger 블록 없는 답변을 반송해 JSON 대신 빈 블록이 최종 출력이 됨). 인스펙터에서는 끈다.
+    env = {**os.environ, "LEDGER_HOOKS_OFF": "1"}
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
 
 
 def adapter_claude(prompt: str, cwd: Path, model: str | None, max_turns: int, timeout: int) -> tuple[str, dict]:

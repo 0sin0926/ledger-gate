@@ -163,6 +163,18 @@ class InspectTest(Base):
         ins = [x for x in self.r.records() if x.get("kind") == "inspect"][0]
         self.assertFalse(ins["worktree_changed"])
 
+    def test_inspector_subprocess_turns_off_ledger_hooks(self):
+        import sys
+        sys.path.insert(0, str(ROOT))
+        from ledger.inspector import _run
+        out = _run(["sh", "-c", "echo $LEDGER_HOOKS_OFF"], self.r.dir, 10).stdout.strip()
+        self.assertEqual(out, "1")
+        self.open_contract()
+        r = self.r.ledger("hook", "stop", stdin=json.dumps({"session_id": "x", "last_assistant_message": "블록 없음"}),
+                          env={"LEDGER_HOOKS_OFF": "1"})
+        self.assertEqual(r.stdout, "")                      # 반송하지 않음
+        self.assertFalse(any(x.get("kind") == "round" for x in self.r.records()))
+
     def test_parse_tolerates_code_fence(self):
         import sys
         sys.path.insert(0, str(ROOT))
