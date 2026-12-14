@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import time
 from pathlib import Path
 
 from . import gitutil, store
@@ -28,7 +29,7 @@ from . import gitutil, store
 BLOCK_RE = re.compile(r"```ledger[ \t]*\n(.*?)```", re.DOTALL)
 CREF_RE = re.compile(r"^(C-\d{2,})@v(\d+)$")
 D_FIELDS = ("what", "why")
-HOOK_MARK = "# ledger-gate commit-msg"
+HOOK_MARK = "# ledger-gate hook"
 
 REASON_MISSING = (
     "Ledger: 답변 마지막에 ```ledger 블록이 없습니다. 이번 답변에서 내린 결정을 "
@@ -138,13 +139,16 @@ def _turn_commits(records: list[dict], session_id: str | None) -> list[str]:
 
 def prompt_hook(stdin_text: str) -> tuple[str, int]:
     """UserPromptSubmit hook: 턴 시작 시점의 HEAD 를 남긴다."""
+    t0 = time.perf_counter()
     data = json.loads(stdin_text or "{}")
-    store.append("R", {"kind": "prompt", "session_id": data.get("session_id"), "head": gitutil.head()})
+    store.append("R", {"kind": "prompt", "session_id": data.get("session_id"), "head": gitutil.head(),
+                       "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1)})
     return "", 0
 
 
 def stop_hook(stdin_text: str) -> tuple[str, int]:
     """(stdout 으로 낼 문자열, exit code)"""
+    t0 = time.perf_counter()
     data = json.loads(stdin_text or "{}")
     retry = bool(data.get("stop_hook_active"))
     answer = last_answer(data["transcript_path"]) if data.get("transcript_path") else ""
@@ -168,7 +172,8 @@ def stop_hook(stdin_text: str) -> tuple[str, int]:
     if problem and not retry:
         # 반송: head 를 남기지 않아 다음 Stop 에서 같은 커밋을 다시 이번 턴으로 본다
         rec = {k: v for k, v in base.items() if k != "head"}
-        store.append("R", {**rec, "outcome": "returned", "decisions": []})
+        store.append("R", {**rec, "outcome": "returned", "decisions": [],
+                           "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1)})
         return json.dumps({"decision": "block", "reason": problem}, ensure_ascii=False), 0
 
     d_ids = []
@@ -188,7 +193,8 @@ def stop_hook(stdin_text: str) -> tuple[str, int]:
         outcome, warning = "recorded_empty", None
     else:
         outcome, warning = "recorded", None
-    store.append("R", {**base, "outcome": outcome, "warning": warning, "decisions": d_ids})
+    store.append("R", {**base, "outcome": outcome, "warning": warning, "decisions": d_ids,
+                       "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1)})
     return "", 0
 
 
@@ -228,26 +234,47 @@ def commit_msg_hook(msg_path: str) -> int:
 
 # ---------------------------------------------------------------- install
 
+GIT_HOOKS = {"commit-msg": "commit-msg \"$1\"", "pre-push": "pre-push"}
+CLAUDE_HOOKS = (("SessionStart", "session-start"), ("UserPromptSubmit", "prompt"), ("Stop", "stop"))
+
+
+def _commands(python: str, pkg_root: Path, top: Path) -> tuple[str, str]:
+    """(git hook 에서 쓸 명령, Claude Code settings.json 에 쓸 명령).
+
+    ledger-gate 저장소 자신에 설치할 때(pkg_root == top)는 절대 경로 대신 저장소 기준 경로를 써서
+    settings.json 을 그대로 커밋·공유할 수 있게 한다.
+    """
+    if pkg_root.resolve() == top.resolve():
+        return '"$(git rev-parse --show-toplevel)/bin/ledger"', '"$CLAUDE_PROJECT_DIR"/bin/ledger'
+    run = f'env PYTHONPATH="{pkg_root}" "{python}" -m ledger'
+    return run, run
+
+
 def install(python: str, pkg_root: Path) -> dict:
     top = gitutil.toplevel()
+    git_cmd, claude_cmd = _commands(python, pkg_root, top)
     hooks_dir = gitutil.git_path("hooks")
     hooks_dir.mkdir(parents=True, exist_ok=True)
-    hook = hooks_dir / "commit-msg"
-    backup = hooks_dir / "commit-msg.ledger-backup"
-    if hook.exists() and HOOK_MARK not in hook.read_text(errors="ignore"):
-        hook.rename(backup)  # 기존 hook 은 지우지 않고 먼저 실행되도록 체이닝
-    chain = f'[ -x "{backup}" ] && {{ "{backup}" "$1" || exit $?; }}\n' if backup.exists() else ""
-    hook.write_text(
-        "#!/bin/sh\n" + HOOK_MARK + "\n" + chain +
-        f'PYTHONPATH="{pkg_root}" exec "{python}" -m ledger hook commit-msg "$1"\n'
-    )
-    hook.chmod(0o755)
+    for name, args in GIT_HOOKS.items():
+        hook = hooks_dir / name
+        backup = hooks_dir / f"{name}.ledger-backup"
+        if hook.exists() and HOOK_MARK not in hook.read_text(errors="ignore"):
+            hook.rename(backup)  # 기존 hook 은 지우지 않고 먼저 실행되도록 체이닝
+        if name == "pre-push":   # pre-push 는 stdin 을 두 번 읽어야 하므로 임시 파일에 받아 둔다
+            chain = (f'IN=$(mktemp); cat > "$IN"\n[ -x "{backup}" ] && {{ "{backup}" "$@" < "$IN" || exit $?; }}\n'
+                     if backup.exists() else 'IN=$(mktemp); cat > "$IN"\n')
+            body = f'{git_cmd} hook pre-push < "$IN"; s=$?; rm -f "$IN"; exit $s\n'
+        else:
+            chain = f'[ -x "{backup}" ] && {{ "{backup}" "$@" || exit $?; }}\n' if backup.exists() else ""
+            body = f"exec {git_cmd} hook {args}\n"
+        hook.write_text("#!/bin/sh\n" + HOOK_MARK + "\n" + chain + body)
+        hook.chmod(0o755)
 
     settings_path = top / ".claude" / "settings.json"
     settings_path.parent.mkdir(parents=True, exist_ok=True)
     settings = json.loads(settings_path.read_text()) if settings_path.exists() else {}
-    for event, which in (("UserPromptSubmit", "prompt"), ("Stop", "stop")):
-        cmd = f'PYTHONPATH="{pkg_root}" "{python}" -m ledger hook {which}'
+    for event, which in CLAUDE_HOOKS:
+        cmd = f"{claude_cmd} hook {which}"
         groups = settings.setdefault("hooks", {}).setdefault(event, [])
         if not any(h.get("command") == cmd for g in groups for h in g.get("hooks", [])):
             groups.append({"hooks": [{"type": "command", "command": cmd}]})
@@ -263,6 +290,10 @@ def install(python: str, pkg_root: Path) -> dict:
         info = {"installed_at": store.now(), "base_commit": gitutil.head()}
         (d / "install.json").write_text(json.dumps(info, ensure_ascii=False) + "\n")
         store.append("R", {"kind": "install", "reinstall": False, "base_commit": info["base_commit"]})
+    # CI 는 .ledger/ 를 못 보므로 기준 커밋을 저장소에 커밋되는 설정 파일에도 남긴다
+    cfg = top / ".ledger-gate.json"
+    if not cfg.exists():
+        cfg.write_text(json.dumps({"base_commit": info["base_commit"]}, indent=2) + "\n")
     gi = top / ".gitignore"
     lines = gi.read_text().splitlines() if gi.exists() else []
     if ".ledger/" not in lines:

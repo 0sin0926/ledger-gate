@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ledger-gate"
+version = "0.2.0"
+description = "에이전틱 코딩의 Contract → Decision → Evidence 를 커밋 단위로 잇고 강제하는 추적성 게이트"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[project.scripts]
+ledger = "ledger.cli:main"
+
+[tool.setuptools]
+packages = ["ledger"]
